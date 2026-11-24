@@ -1,0 +1,211 @@
+(() => {
+    const command = "productorRangeCheckpoint";
+    const popupUrl = chrome.runtime.getURL("popup.html");
+    const researchEnabledKey = "productor.merch.ResearchEnabled";
+    const tracking = ["page", "ref", "ref_", "qid", "sr", "sprefix", "crid", "dib", "dib_tag"];
+    const resumeExpiry = 10 * 60 * 1000;
+    const consuming = new Set();
+    let connection;
+
+    function searchKey(address) {
+        if (!address) return;
+        const url = new URL(address);
+        if (url.protocol !== "https:" || !/^(?:www|smile)\.amazon\.(?:com|de|co\.uk|fr|it|es|ca|co\.jp|com\.au|com\.br|com\.mx|cn|in|nl)$/.test(url.hostname)) return;
+        for (const parameter of tracking) url.searchParams.delete(parameter);
+        url.searchParams.sort();
+        url.hash = "";
+        return url.href;
+    }
+
+    function database() {
+        if (!connection) {
+            connection = new Promise((resolve, reject) => {
+                const request = indexedDB.open("productor-page-range", 1);
+                request.onupgradeneeded = () => {
+                    request.result.createObjectStore("runs", { keyPath: "key" });
+                    request.result.createObjectStore("pages", { keyPath: ["key", "number"] });
+                    request.result.createObjectStore("listings", { keyPath: ["key", "asin"] });
+                };
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            }).catch(error => {
+                connection = undefined;
+                throw error;
+            });
+        }
+        return connection;
+    }
+
+    function resultOf(request) {
+        return new Promise((resolve, reject) => {
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+    }
+
+    function resumeKey(tabId) {
+        return `productorRangeResume:${tabId}`;
+    }
+
+    async function consumeResume(tabId, key, id) {
+        if (tabId == null || consuming.has(tabId)) return { result: false };
+        consuming.add(tabId);
+        try {
+            const storageKey = resumeKey(tabId);
+            const { [storageKey]: request } = await chrome.storage.session.get(storageKey);
+            if (!request) return { result: false };
+            const expired = request.expiresAt <= Date.now();
+            if (expired || request.key === key) await chrome.storage.session.remove(storageKey);
+            return { result: !expired && request.key === key && request.id === id };
+        } finally {
+            consuming.delete(tabId);
+        }
+    }
+
+    async function handlePopup({ operation, key, id }) {
+        if (operation === "delete") {
+            if (typeof key !== "string" || typeof id !== "string" || searchKey(key) !== key) return { error: "Invalid saved run." };
+            const result = await handle(key, { operation: "clear", id });
+            return result.stale ? { error: "This saved run changed. Reopen the popup to refresh the list." } : { result: true };
+        }
+        const db = await database();
+        const runs = db.transaction("runs").objectStore("runs");
+        if (operation === "list") {
+            const saved = await resultOf(runs.getAll());
+            return { result: saved.map(({ id, key, from, to, nextPage, lastPage, finished, startedAt, finishedAt, updatedAt }) => ({
+                id, key, from, to, nextPage, lastPage, finished, startedAt, finishedAt, updatedAt, pagesSaved: nextPage - from,
+            })).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)) };
+        }
+
+        const run = await resultOf(runs.get(key));
+        if (!run || run.id !== id || searchKey(run.key) !== run.key) {
+            return { error: "This saved scan changed. Reopen the popup to refresh the list." };
+        }
+        const { [researchEnabledKey]: enabled } = await chrome.storage.local.get(researchEnabledKey);
+        if (String(enabled) === "false") return { error: "Enable research on Amazon pages in Settings to open this scan." };
+        if (run.finished) {
+            await chrome.tabs.create({ url: run.key });
+            return { result: true };
+        }
+
+        // Arm the new tab before navigation so fast page loads can see the request.
+        const tab = await chrome.tabs.create({ url: "about:blank", active: false });
+        const storageKey = resumeKey(tab.id);
+        try {
+            await chrome.storage.session.set({ [storageKey]: { key: run.key, id, expiresAt: Date.now() + resumeExpiry } });
+            await chrome.tabs.update(tab.id, { url: run.key, active: true });
+        } catch (error) {
+            await Promise.allSettled([chrome.storage.session.remove(storageKey), chrome.tabs.remove(tab.id)]);
+            throw error;
+        }
+        return { result: true };
+    }
+
+    function savePage(pages, run, { number, records, fingerprint, last }) {
+        pages.put({ key: run.key, number, records, fingerprint });
+        run.nextPage += 1;
+        run.updatedAt = Date.now();
+        if (last) run.lastPage = number;
+    }
+
+    async function handle(key, message) {
+        const db = await database();
+        const { operation, id, lease } = message;
+        const readOnly = ["read", "pages", "listings"].includes(operation);
+        const transaction = db.transaction(["runs", "pages", "listings"], readOnly ? "readonly" : "readwrite",
+            readOnly ? {} : { durability: "strict" });
+        const committed = new Promise((resolve, reject) => {
+            transaction.oncomplete = resolve;
+            transaction.onabort = () => reject(transaction.error || new Error("Checkpoint write aborted"));
+        });
+        // A failed request can reject before the transaction's abort event arrives.
+        committed.catch(() => {});
+        const runs = transaction.objectStore("runs");
+        const pages = transaction.objectStore("pages");
+        const listings = transaction.objectStore("listings");
+        const rows = IDBKeyRange.bound([key], [key, []]);
+        const run = await resultOf(runs.get(key));
+        let result;
+
+        if (operation === "read") {
+            result = run;
+        } else if (operation === "start" && (run?.id ?? null) === (message.expectedId ?? null)) {
+            pages.delete(rows);
+            listings.delete(rows);
+            const { from, to, keys, forceFresh, exclusionText = "" } = message.plan;
+            const startedAt = Date.now();
+            result = { key, id, lease, from, to, keys, forceFresh, exclusionText, nextPage: from, finished: false, startedAt, updatedAt: startedAt };
+            if (message.firstPage?.number === from) savePage(pages, result, message.firstPage);
+            runs.put(result);
+        } else if (run?.id !== id || !run) {
+            return { stale: true };
+        } else if (operation === "clear") {
+            pages.delete(rows);
+            listings.delete(rows);
+            runs.delete(key);
+        } else if (operation === "exclusions" && typeof message.text === "string") {
+            run.exclusionText = message.text;
+            runs.put(run);
+        } else if (operation === "claim") {
+            if (!run.finished) {
+                run.lease = lease;
+                run.updatedAt = Date.now();
+                runs.put(run);
+            }
+            result = run;
+        } else if (operation === "pages") {
+            const range = IDBKeyRange.bound([key, message.from], [key, message.to]);
+            result = await resultOf(pages.getAll(range));
+        } else if (operation === "listings") {
+            const range = IDBKeyRange.bound([key, message.after || ""], [key, []], true);
+            result = await resultOf(listings.getAll(range, 250));
+        } else if (run.lease !== lease) {
+            return { stale: true };
+        } else if (operation === "page" && run.nextPage === message.number) {
+            savePage(pages, run, message);
+            runs.put(run);
+        } else if (operation === "listing") {
+            listings.put({ key, asin: message.asin, data: message.data });
+        } else if (operation === "metrics" && ["history", "estimates"].includes(message.type)) {
+            await Promise.all(Object.entries(message.data).map(async ([asin, data]) => {
+                const listing = await resultOf(listings.get([key, asin]));
+                if (listing) listings.put({ ...listing, [message.type]: data });
+            }));
+        } else if (operation === "finish") {
+            run.finished = true;
+            run.summary = message.summary;
+            run.finishedAt = run.updatedAt = Date.now();
+            runs.put(run);
+            result = run.finishedAt;
+        } else {
+            return { stale: true };
+        }
+        await committed;
+        return { result };
+    }
+
+    chrome.runtime.onMessage.addListener((message, sender, reply) => {
+        if (message?.cmd !== command) return false;
+        const { operation } = message;
+        if (["list", "open", "delete"].includes(operation)) {
+            if (sender.id !== chrome.runtime.id || sender.url !== popupUrl) return false;
+            const errors = {
+                list: "Saved progress could not be loaded. Try reopening the popup.",
+                open: "This Amazon search could not be opened. Try again.",
+                delete: "This saved run could not be deleted. Try again.",
+            };
+            handlePopup(message).then(reply, () => reply({ error: errors[operation] }));
+            return true;
+        }
+        if (sender.frameId !== 0) return false;
+        const key = searchKey(sender.url);
+        if (!key) return false;
+        const request = operation === "consumeResume" ? consumeResume(sender.tab?.id, key, message.id) : handle(key, message);
+        request.then(reply, () => reply({ unavailable: true }));
+        return true;
+    });
+
+    chrome.tabs.onRemoved.addListener(tabId => {
+        chrome.storage.session.remove(resumeKey(tabId)).catch(() => {});
+    });
+})();

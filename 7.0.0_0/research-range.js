@@ -1,0 +1,793 @@
+(() => {
+    const rowHeight = 72;
+    const overscan = 5;
+    const number = new Intl.NumberFormat();
+    const collectionDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+    const sorts = [
+        ["original", "Amazon order"],
+        ["rocket", "Rocket sellers", "desc"],
+        ["rank", "Sales Rank (BSR)", "asc"],
+        ["date", "Date added", "desc"],
+        ["bought", "Bought in past month", "desc"],
+    ];
+
+    function element(tag, className, text = "") {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text) node.textContent = text;
+        return node;
+    }
+
+    function button(label, className = "btn btn-sm") {
+        const node = element("button", className, label);
+        node.type = "button";
+        return node;
+    }
+
+    function compareValues(a, b, direction) {
+        if (a === b) return 0;
+        if (a == null) return 1;
+        if (b == null) return -1;
+        return direction === "asc" ? a - b : b - a;
+    }
+
+    const valueForSort = {
+        rank: row => row.data?.rank || null,
+        rocket: row => row.data?.publishedDateInt || null,
+        date: row => row.data?.publishedDateInt || null,
+        bought: row => row.purchases?.count,
+    };
+
+    const listingColumns = [
+        ["Title", row => row.title],
+        ["ASIN", row => row.asin],
+        ["Amazon URL", row => row.url],
+        ["BSR", row => row.data?.rank || ""],
+        ["Date added", row => row.data?.publishedDate],
+        ["Bought in past month", row => row.purchases?.display],
+        ["Amazon page", row => row.sourcePage],
+    ];
+    const keywordColumns = [
+        ["ResearchFocusKeywords", "Focus keywords", row => row.data?.keywords?.map(keyword => keyword.word).join(", ")],
+        ["ResearchAllKeywords", "All keywords", row => row.data?.keywordsAll?.join(", ")],
+        ["ResearchLongTailKeywords", "Long-tail keywords", row => row.data?.longTailKeywords?.join(", ")],
+    ];
+
+    function normalizedWords(value) {
+        return value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}\p{M}]+/gu)?.join(" ") || "";
+    }
+
+    function csvCell(value) {
+        const text = String(value ?? "");
+        const safe = typeof value === "string" && /^(?:[\t\r\n]|\s*[=+\-@])/u.test(text) ? `'${text}` : text;
+        return `"${safe.replaceAll('"', '""')}"`;
+    }
+
+    async function checkpoint(operation, parameters = {}) {
+        const response = await chrome.runtime.sendMessage({ cmd: "productorRangeCheckpoint", operation, ...parameters });
+        if (response?.stale) {
+            const error = new Error("Saved range changed in another tab");
+            error.stale = true;
+            throw error;
+        }
+        if (!response || response.unavailable) throw new Error("Checkpoint storage unavailable");
+        return response.result;
+    }
+
+    function create({ api, fetchPage, loadListing, onRefresh, isActiveSearch, page, marketplace, searchTerm }) {
+        const root = element("section", "prdm-page-range");
+        root.hidden = true;
+        const heading = element("h2", "prdm-page-range-title", "Page range results");
+        const countLabel = element("p", "prdm-page-range-count");
+        const collection = element("div", "prdm-page-range-controls prdm-page-range-collection");
+        const dateLabel = element("span");
+        const refreshResults = button("Refresh results");
+        refreshResults.addEventListener("click", () => onRefresh({ from: state.from, to: state.to, keys: state.keys }));
+        collection.append(dateLabel, refreshResults);
+        const saveStatus = element("p", "prdm-page-range-storage-status");
+        saveStatus.setAttribute("role", "status");
+        saveStatus.hidden = true;
+        const controls = element("div", "prdm-page-range-controls");
+        const filters = element("div", "prdm-page-range-controls prdm-page-range-filters");
+        const excludeLabel = element("label", "prdm-page-range-exclusions", "Exclude keywords");
+        const exclusionInput = element("input");
+        exclusionInput.type = "search";
+        exclusionInput.placeholder = "Comma-separated words or phrases";
+        exclusionInput.autocomplete = "off";
+        excludeLabel.append(exclusionInput);
+        const exportControls = element("div", "prdm-page-range-export");
+        const csvSeparator = element("select");
+        csvSeparator.setAttribute("aria-label", "CSV separator");
+        csvSeparator.add(new Option("Semicolon (;)", ";"));
+        csvSeparator.add(new Option("Comma (,)", ","));
+        const exportCsv = button("Export CSV");
+        exportCsv.disabled = true;
+        exportControls.append(csvSeparator, exportCsv);
+        filters.append(excludeLabel, exportControls);
+        const controlsBySort = new Map();
+        const table = element("div", "prdm-page-range-table");
+        table.setAttribute("role", "table");
+        table.setAttribute("aria-label", "Page range listings");
+        const header = element("div", "prdm-page-range-columns prdm-page-range-columns-header");
+        header.setAttribute("role", "row");
+        header.setAttribute("aria-rowindex", "1");
+        for (const label of ["Listing", "BSR", "Date added", "Bought in past month", "Amazon page"]) {
+            const cell = element("span", "", label);
+            cell.setAttribute("role", "columnheader");
+            header.append(cell);
+        }
+        const viewport = element("div", "prdm-page-range-viewport");
+        viewport.tabIndex = 0;
+        viewport.setAttribute("aria-label", "Scroll through listings");
+        viewport.style.setProperty("--prdm-range-row-height", `${rowHeight}px`);
+        const canvas = element("div", "prdm-page-range-canvas");
+        canvas.setAttribute("role", "rowgroup");
+        viewport.append(canvas);
+        table.append(header, viewport);
+        const tableWrapper = element("div", "prdm-page-range-table-wrapper");
+        tableWrapper.append(table);
+        const empty = element("p", "prdm-page-range-empty");
+        const details = element("section", "prdm-page-range-details");
+        details.hidden = true;
+        const detailsHeader = element("div", "prdm-page-range-controls");
+        const detailsTitle = element("h3", "prdm-page-range-details-title");
+        detailsTitle.tabIndex = -1;
+        const closeDetails = button("Close details");
+        const detailsBody = element("div");
+        detailsHeader.append(detailsTitle, closeDetails);
+        details.append(detailsHeader, detailsBody);
+        const summary = element("div");
+        root.append(heading, countLabel, collection, saveStatus, filters, controls, tableWrapper, empty, details, summary);
+
+        const imagePreview = element("div", "prdm-range-image-preview");
+        imagePreview.id = "productor-range-image-preview";
+        imagePreview.hidden = true;
+        const previewImage = element("img");
+        previewImage.decoding = "async";
+        imagePreview.append(previewImage);
+        const previewEvents = new AbortController();
+        let previewTrigger;
+        let previewFallback;
+
+        function closeImagePreview(trigger) {
+            if (!previewTrigger || (trigger && trigger !== previewTrigger)) return;
+            previewTrigger.setAttribute("aria-expanded", "false");
+            previewTrigger = undefined;
+            imagePreview.hidden = true;
+            previewImage.removeAttribute("src");
+        }
+
+        function positionImagePreview() {
+            if (imagePreview.hidden) return;
+            if (!previewTrigger?.isConnected) {
+                closeImagePreview();
+                return;
+            }
+            const anchor = previewTrigger.getBoundingClientRect();
+            const viewportBounds = viewport.getBoundingClientRect();
+            if (anchor.bottom <= Math.max(0, viewportBounds.top) || anchor.top >= Math.min(window.innerHeight, viewportBounds.bottom) ||
+                anchor.right <= Math.max(0, viewportBounds.left) || anchor.left >= Math.min(window.innerWidth, viewportBounds.right)) {
+                closeImagePreview();
+                return;
+            }
+            const inset = 12;
+            const size = Math.min(540, window.innerWidth - 2 * inset, window.innerHeight - 2 * inset);
+            const nextToImage = anchor.right + inset + size <= window.innerWidth - inset ?
+                anchor.right + inset : anchor.left - size - inset;
+            const left = Math.max(inset, Math.min(nextToImage, window.innerWidth - size - inset));
+            const top = Math.max(inset, Math.min(anchor.top + (anchor.height - size) / 2, window.innerHeight - size - inset));
+            imagePreview.style.left = `${left}px`;
+            imagePreview.style.top = `${top}px`;
+            imagePreview.style.width = imagePreview.style.height = `${size}px`;
+        }
+
+        function showImagePreview(trigger, record) {
+            if (previewTrigger === trigger) return;
+            closeImagePreview();
+            previewTrigger = trigger;
+            previewFallback = record.image;
+            if (!imagePreview.isConnected) document.body.append(imagePreview);
+            previewImage.alt = record.title;
+            previewImage.src = record.previewImage || record.image;
+        }
+
+        previewImage.addEventListener("load", () => {
+            if (!previewTrigger?.isConnected) return;
+            imagePreview.hidden = false;
+            previewTrigger.setAttribute("aria-expanded", "true");
+            positionImagePreview();
+        });
+        previewImage.addEventListener("error", () => {
+            if (!previewTrigger) return;
+            if (previewImage.getAttribute("src") !== previewFallback) previewImage.src = previewFallback;
+            else closeImagePreview();
+        });
+        const { signal: previewSignal } = previewEvents;
+        window.addEventListener("scroll", positionImagePreview, { capture: true, passive: true, signal: previewSignal });
+        window.addEventListener("resize", positionImagePreview, { signal: previewSignal });
+        window.addEventListener("pointerdown", event => {
+            if (previewTrigger && !previewTrigger.contains(event.target)) closeImagePreview();
+        }, { signal: previewSignal });
+        window.addEventListener("keydown", event => {
+            if (event.key === "Escape") closeImagePreview();
+        }, { signal: previewSignal });
+
+        const mounted = new Map();
+        let sorted = [];
+        let exclusions = [];
+        let exclusionRevision = 0;
+        let sortKey = "original";
+        let sortDirection;
+        let openRecord;
+        let state;
+        let savedId;
+        let running;
+        let refreshTimer;
+        let animation;
+
+        function updateMetrics() {
+            const panel = detailsBody.firstElementChild;
+            if (!panel || !openRecord) return;
+            api.fillSalesMetrics(panel, openRecord.asin, state.history, state.estimates, state.settings);
+        }
+
+        function showDetails(record, focus = false) {
+            openRecord = record;
+            details.hidden = false;
+            detailsTitle.textContent = record.title;
+            if (!record.done) {
+                detailsBody.textContent = "Loading selected details…";
+            } else {
+                const template = element("template");
+                template.innerHTML = api.cardMarkup(state.settings, record.asin, true, true);
+                const panel = template.content.firstElementChild;
+                panel.querySelector(".prdm-entry-bsr")?.closest(".prdm-research-entry").remove();
+                panel.querySelector(".prdm-entry-added")?.closest(".prdm-research-entry").remove();
+                if (record.data) api.renderProduct(record.data, null, panel, state.settings);
+                for (const node of panel.querySelectorAll(".prdm-research-entry span, .prdm-research-entry div, .prdm-research-entry small")) {
+                    if (!node.children.length && node.textContent.trim() === "Loading...") node.textContent = "N/A";
+                }
+                detailsBody.replaceChildren(panel);
+                updateMetrics();
+            }
+            if (focus) detailsTitle.focus();
+        }
+
+        function hideDetails() {
+            openRecord = undefined;
+            details.hidden = true;
+            detailsBody.replaceChildren();
+        }
+
+        closeDetails.addEventListener("click", () => {
+            const opener = mounted.get(openRecord?.asin)?.detailButton;
+            hideDetails();
+            (opener || viewport).focus({ preventScroll: true });
+        });
+
+        function createRow(record) {
+            const row = element("div", "prdm-page-range-columns prdm-page-range-row");
+            row.dataset.asin = record.asin;
+            row.setAttribute("role", "row");
+            const product = element("div", "prdm-page-range-product");
+            const image = record.image ? button("", "prdm-page-range-image prdm-page-range-image-trigger") :
+                element("span", "prdm-page-range-image");
+            if (record.image) {
+                const thumb = element("img");
+                thumb.alt = "";
+                thumb.loading = "lazy";
+                thumb.decoding = "async";
+                thumb.src = record.image;
+                image.append(thumb);
+                image.setAttribute("aria-label", `Preview image for ${record.title}`);
+                image.setAttribute("aria-controls", imagePreview.id);
+                image.setAttribute("aria-expanded", "false");
+                image.addEventListener("pointerenter", event => {
+                    if (event.pointerType !== "touch") showImagePreview(image, record);
+                });
+                image.addEventListener("pointerleave", event => {
+                    if (event.pointerType !== "touch") closeImagePreview(image);
+                });
+                image.addEventListener("click", () => showImagePreview(image, record));
+                image.addEventListener("blur", () => closeImagePreview(image));
+            }
+            const name = element("div", "prdm-page-range-name");
+            const link = element("a", "prdm-page-range-link", record.title);
+            link.href = record.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.title = record.title;
+            name.append(link);
+            let detailButton;
+            if (state.showListingDetails) {
+                detailButton = button("Details", "prdm-page-range-detail-button");
+                detailButton.setAttribute("aria-label", `Details for ${record.title}`);
+                detailButton.addEventListener("click", () => showDetails(record, true));
+                name.append(detailButton);
+            }
+            product.append(image, name);
+            const rank = element("span", "prdm-page-range-value");
+            const date = element("span", "prdm-page-range-value");
+            const bought = element("span", "prdm-page-range-value", record.purchases?.display || "—");
+            if (record.purchases) bought.title = record.purchases.label;
+            const sourcePage = element("span", "prdm-page-range-value", String(record.sourcePage));
+            for (const cell of [product, rank, date, bought, sourcePage]) cell.setAttribute("role", "cell");
+            row.append(product, rank, date, bought, sourcePage);
+            return { row, rank, date, detailButton };
+        }
+
+        function drawWindow() {
+            if (root.hidden) return;
+            const first = Math.max(0, Math.floor(viewport.scrollTop / rowHeight) - overscan);
+            const last = Math.min(sorted.length, Math.ceil((viewport.scrollTop + viewport.clientHeight) / rowHeight) + overscan);
+            const visible = new Map();
+            for (let index = first; index < last; index += 1) visible.set(sorted[index].asin, index);
+            // Keep the focused listing mounted while its link or Details button has keyboard focus.
+            const focusedControl = document.activeElement;
+            const focused = focusedControl?.closest(".prdm-page-range-row");
+            if (focused && canvas.contains(focused) && !visible.has(focused.dataset.asin)) {
+                const index = sorted.findIndex(record => record.asin === focused.dataset.asin);
+                if (index >= 0) visible.set(focused.dataset.asin, index);
+            }
+            for (const [asin, cells] of mounted) {
+                if (visible.has(asin)) continue;
+                cells.row.remove();
+                mounted.delete(asin);
+            }
+            let next = canvas.firstElementChild;
+            for (const [asin, index] of [...visible].sort((a, b) => a[1] - b[1])) {
+                const record = sorted[index];
+                const cells = mounted.get(asin) || createRow(record);
+                mounted.set(asin, cells);
+                if (cells.row === next) next = next.nextElementSibling;
+                else canvas.insertBefore(cells.row, next);
+                cells.row.style.top = `${index * rowHeight}px`;
+                cells.row.setAttribute("aria-rowindex", String(index + 2));
+                const rank = record.data?.rank;
+                const rankText = rank > 0 ? `# ${number.format(rank)}` : record.done ? "N/A" : "…";
+                const dateText = record.data?.publishedDate || (record.done ? "N/A" : "…");
+                if (cells.rank.textContent !== rankText) cells.rank.textContent = rankText;
+                if (cells.date.textContent !== dateText) cells.date.textContent = dateText;
+            }
+            if (focused && canvas.contains(focused) && document.activeElement !== focusedControl) {
+                focusedControl.focus({ preventScroll: true });
+            }
+            if (previewTrigger && !canvas.contains(previewTrigger)) closeImagePreview();
+            else positionImagePreview();
+        }
+
+        function queueWindow() {
+            if (animation) return;
+            animation = requestAnimationFrame(() => {
+                animation = undefined;
+                drawWindow();
+            });
+        }
+
+        function refresh() {
+            clearTimeout(refreshTimer);
+            refreshTimer = undefined;
+            const records = [...state.records.values()];
+            sorted = records.filter(record => (sortKey !== "rocket" || record.data?.rank > 0) &&
+                !exclusions.some(keyword => record.filterTitle.includes(keyword)));
+            if (openRecord && !sorted.includes(openRecord)) hideDetails();
+            const value = valueForSort[sortKey];
+            if (value) sorted.sort((a, b) => compareValues(value(a), value(b), sortDirection));
+            const pages = state.from === state.to ? `Amazon page ${state.from}` : `Amazon pages ${state.from}–${state.to}`;
+            const count = `${number.format(records.length)} ${records.length === 1 ? "listing" : "listings"}`;
+            const shown = number.format(sorted.length);
+            const countPrefix = sortKey === "rocket" ? `${shown} ranked of ` : exclusions.length ? `${shown} of ` : "";
+            countLabel.textContent = `${pages} · ${countPrefix}${count}`;
+            const timestamp = state.finished ? state.finishedAt : state.startedAt || state.updatedAt;
+            const datePrefix = state.finished ? "Collected" : state.startedAt ? "Collection started" : "Last saved";
+            dateLabel.textContent = timestamp ? `${datePrefix} ${collectionDate.format(timestamp)}` : "Collection date unavailable";
+            refreshResults.hidden = !onRefresh || !state.id || (!state.finished && state.nextPage === state.from);
+            exportCsv.disabled = sorted.length === 0;
+            table.setAttribute("aria-rowcount", String(sorted.length + 1));
+            tableWrapper.hidden = sorted.length === 0;
+            empty.hidden = sorted.length > 0;
+            empty.textContent = exclusions.length && records.length ? "No listings match the current filters." : sortKey === "rocket" ?
+                (state.finished ? "No listings with a BSR in this range." : "Listings appear here as their BSR becomes available.") :
+                "Results appear here as Amazon pages load.";
+            canvas.style.height = `${sorted.length * rowHeight}px`;
+            drawWindow();
+        }
+
+        function applyExclusions(text) {
+            if (exclusionInput.value !== text) exclusionInput.value = text;
+            exclusions = [...new Set(text.split(",").map(normalizedWords).filter(Boolean))]
+                .map(keyword => ` ${keyword} `);
+        }
+
+        async function saveExclusions(id, text) {
+            if (!id) return;
+            try {
+                await checkpoint("exclusions", { id, text });
+            } catch (error) {
+                if (!isActiveSearch() || state?.id !== id || exclusionInput.value !== text) return;
+                saveStatus.textContent = error.stale ? "This saved run changed in another tab. Reload to edit its filter." :
+                    "The exclusion filter could not be saved.";
+                saveStatus.hidden = false;
+            }
+        }
+
+        exclusionInput.addEventListener("input", () => {
+            const text = exclusionInput.value;
+            exclusionRevision += 1;
+            applyExclusions(text);
+            saveExclusions(state?.id, text);
+            if (!state) return;
+            closeImagePreview();
+            viewport.scrollTop = 0;
+            refresh();
+        });
+
+        exportCsv.addEventListener("click", () => {
+            refresh();
+            if (!sorted.length) return;
+            const columns = [...listingColumns, ...keywordColumns.filter(([setting]) => state.settings[setting])
+                .map(([, label, value]) => [label, value])];
+            const separator = csvSeparator.value;
+            const header = columns.map(([label]) => csvCell(label)).join(separator);
+            const rows = sorted.map(row => columns.map(([, value]) => csvCell(value(row))).join(separator));
+            const url = URL.createObjectURL(new Blob(["\uFEFF", [header, ...rows].join("\r\n"), "\r\n"], { type: "text/csv;charset=utf-8" }));
+            const download = element("a");
+            const term = searchTerm.replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "").slice(0, 60);
+            download.href = url;
+            download.download = `productor${term ? `-${term}` : ""}-pages-${state.from}-${state.to}.csv`;
+            document.body.append(download);
+            download.click();
+            download.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 30_000);
+        });
+
+        function scheduleRefresh() {
+            if (!refreshTimer) refreshTimer = setTimeout(refresh, 180);
+        }
+
+        function makeState({ from, to, keys, forceFresh, nextPage = from, lastPage, finished, startedAt, finishedAt,
+            updatedAt, history, estimates, summary: savedSummary }, settings) {
+            return {
+                from, to, keys, settings, forceFresh, startedAt, updatedAt, finishedAt: finishedAt || (finished ? updatedAt : undefined),
+                signature: JSON.stringify([from, to, keys]), nextPage, lastPage, finished: Boolean(finished),
+                records: new Map(), pageFingerprints: new Set(),
+                showListingDetails: keys.some(key => key !== "ResearchSummary" && key !== "ResearchSuggestedKeywords"),
+                history: Object.assign(Object.create(null), history), estimates: Object.assign(Object.create(null), estimates),
+                savedSummary,
+            };
+        }
+
+        function resetView() {
+            closeImagePreview();
+            api.unmount(summary);
+            mounted.clear();
+            sorted = [];
+            canvas.replaceChildren();
+            viewport.scrollTop = 0;
+            hideDetails();
+        }
+
+        async function readState(run, settings, active) {
+            const recovered = makeState(run, settings);
+            recovered.id = run.id;
+            recovered.lease = run.lease;
+            for (let from = run.from; from < run.nextPage && active(); from += 12) {
+                const batch = await checkpoint("pages", { id: run.id, from, to: Math.min(from + 11, run.nextPage - 1) });
+                for (const saved of batch) {
+                    recovered.pageFingerprints.add(saved.fingerprint);
+                    for (const record of saved.records) recovered.records.set(record.asin, record);
+                }
+            }
+            let after;
+            while (active() && recovered.records.size) {
+                const batch = await checkpoint("listings", { id: run.id, after });
+                for (const saved of batch) {
+                    const record = recovered.records.get(saved.asin);
+                    if (record) Object.assign(record, { done: true, data: saved.data });
+                    if (saved.history) recovered.history[saved.asin] = saved.history;
+                    if (saved.estimates) recovered.estimates[saved.asin] = saved.estimates;
+                }
+                if (batch.length < 250) break;
+                after = batch.at(-1).asin;
+            }
+            return recovered;
+        }
+
+        async function restoreSummary(recovered, active) {
+            if (!recovered.finished || !recovered.savedSummary) return;
+            const products = [...recovered.records.values()].filter(record => record.data).map(record => record.data);
+            await api.renderExtras({ products, researchSettings: recovered.settings, marketplace, searchTerm, page, summary,
+                loadedPages: recovered.nextPage - recovered.from, active, restoredSummary: recovered.savedSummary });
+        }
+
+        function showStorageUnavailable() {
+            saveStatus.textContent = "Local storage is unavailable. The latest progress is kept in this tab.";
+            saveStatus.hidden = false;
+        }
+
+        async function save(operation, parameters) {
+            const writing = state;
+            if (!writing.id || !writing.lease) return;
+            try {
+                return await checkpoint(operation, { id: writing.id, lease: writing.lease, ...parameters });
+            } catch (error) {
+                if (error.stale) throw error;
+                writing.lease = undefined;
+                if (state === writing && isActiveSearch()) showStorageUnavailable();
+            }
+        }
+
+        function preparePage(result, number, target) {
+            const fingerprint = result.records.map(record => record.asin).join(",");
+            if (!fingerprint || target.pageFingerprints.has(fingerprint) || (result.selectedPage && result.selectedPage !== number)) return;
+            const records = [];
+            const seen = new Set();
+            for (const record of result.records) {
+                if (target.records.has(record.asin) || seen.has(record.asin)) continue;
+                seen.add(record.asin);
+                record.filterTitle = ` ${normalizedWords(record.title)} `;
+                records.push(record);
+            }
+            return { number, records, fingerprint, last: result.last };
+        }
+
+        function applyPage({ number, records, fingerprint, last }) {
+            state.pageFingerprints.add(fingerprint);
+            for (const record of records) state.records.set(record.asin, record);
+            state.nextPage += 1;
+            if (last) state.lastPage = number;
+        }
+
+        for (const [key, label, initialDirection] of sorts) {
+            const control = button(label);
+            control.setAttribute("aria-label", label);
+            control.setAttribute("aria-pressed", String(key === sortKey));
+            control.addEventListener("click", () => {
+                sortDirection = initialDirection && sortKey === key && sortDirection === initialDirection && key !== "rocket" ?
+                    (initialDirection === "asc" ? "desc" : "asc") : initialDirection;
+                sortKey = key;
+                for (const [otherKey, otherButton] of controlsBySort) {
+                    otherButton.setAttribute("aria-pressed", String(otherKey === key));
+                    const arrow = otherKey === key && sortDirection ? (sortDirection === "asc" ? " ↑" : " ↓") : "";
+                    otherButton.textContent = otherButton.getAttribute("aria-label") + arrow;
+                }
+                viewport.scrollTop = 0;
+                refresh();
+            });
+            controlsBySort.set(key, control);
+            controls.append(control);
+        }
+        viewport.addEventListener("scroll", queueWindow, { passive: true });
+        const resize = new ResizeObserver(queueWindow);
+        resize.observe(viewport);
+
+        async function run({ from, to, settings, keys, progress, status, refreshExisting = false }) {
+            const signature = JSON.stringify([from, to, keys]);
+            const restart = refreshExisting || state?.signature !== signature || state.finished;
+            const replacement = refreshExisting ? makeState({ from, to, keys, forceFresh: true, startedAt: Date.now() }, settings) : undefined;
+            if (restart && !replacement) {
+                resetView();
+                state = makeState({ from, to, keys, startedAt: Date.now() }, settings);
+                saveStatus.hidden = true;
+            }
+            const controller = new AbortController();
+            running = controller;
+            const { signal } = controller;
+            const active = () => running === controller && !signal.aborted && isActiveSearch();
+            const aborted = new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+            refresh();
+
+            let failedPage;
+            let reachedEnd;
+            let changedInAnotherTab = false;
+            try {
+                let firstPage;
+                if (replacement) {
+                    status.textContent = `Refreshing Amazon page ${from} of ${to}…`;
+                    try {
+                        firstPage = preparePage(await fetchPage(from, signal, true), from, replacement);
+                    } catch {
+                        // Keep the last snapshot if Amazon cannot return the first refreshed page.
+                    }
+                    if (!active()) return;
+                    if (!firstPage) {
+                        status.textContent = `Amazon page ${from} could not be refreshed. Your saved results are still available.`;
+                        return;
+                    }
+                }
+                try {
+                    const lease = crypto.randomUUID();
+                    if (restart) {
+                        const id = crypto.randomUUID();
+                        const exclusionText = exclusionInput.value;
+                        const saved = await checkpoint("start", { id, lease, expectedId: savedId,
+                            plan: { from, to, keys, forceFresh: refreshExisting, exclusionText }, firstPage });
+                        savedId = id;
+                        const writing = replacement || state;
+                        writing.id = id;
+                        writing.lease = lease;
+                        writing.startedAt = saved?.startedAt || writing.startedAt;
+                        if (exclusionInput.value !== exclusionText) saveExclusions(id, exclusionInput.value);
+                    } else if (state.id && state.lease) {
+                        const revision = exclusionRevision;
+                        const saved = await checkpoint("claim", { id: state.id, lease });
+                        const recovered = await readState(saved, settings, active);
+                        if (!active()) return;
+                        resetView();
+                        state = recovered;
+                        if (revision === exclusionRevision) applyExclusions(saved.exclusionText || "");
+                        refresh();
+                        if (recovered.finished) {
+                            await restoreSummary(recovered, active);
+                            if (active()) status.textContent = "Saved results restored.";
+                            return;
+                        }
+                    }
+                } catch (error) {
+                    if (error.stale) throw error;
+                    if (replacement) {
+                        if (active()) status.textContent = "Could not save the refresh. Your previous results are still available.";
+                        return;
+                    }
+                    state.lease = undefined;
+                    if (active()) showStorageUnavailable();
+                }
+                if (replacement && isActiveSearch()) {
+                    resetView();
+                    state = replacement;
+                    saveStatus.hidden = true;
+                    applyPage(firstPage);
+                    refresh();
+                }
+                if (!active()) return;
+                progress.max = to - from + 1;
+                progress.value = state.nextPage - from;
+                while (active() && state.nextPage <= to && !state.lastPage) {
+                    const sourcePage = state.nextPage;
+                    status.textContent = `Loading Amazon page ${sourcePage} of ${to}…`;
+                    try {
+                        const result = await fetchPage(sourcePage, signal, state.forceFresh);
+                        if (!active()) return;
+                        const page = preparePage(result, sourcePage, state);
+                        if (!page) {
+                            failedPage = sourcePage;
+                            break;
+                        }
+                        await save("page", page);
+                        if (!active()) return;
+                        applyPage(page);
+                        progress.value = state.nextPage - from;
+                        scheduleRefresh();
+                    } catch (error) {
+                        if (error.stale) throw error;
+                        if (!active()) return;
+                        failedPage = sourcePage;
+                        break;
+                    }
+                }
+                if (!active()) return;
+                reachedEnd = state.lastPage && state.lastPage < to;
+                const records = [...state.records.values()];
+                if (records.length) {
+                    const pending = records.filter(record => !record.done);
+                    progress.max = records.length;
+                    progress.value = records.length - pending.length;
+                    status.textContent = `Loading ${keys.length ? "listing details" : "BSR and dates"} for ${number.format(records.length)} listings…`;
+                    await Promise.race([api.runQueue(pending.map(record => async () => {
+                        if (!active()) return;
+                        const data = await loadListing(record, keys, signal, state.forceFresh);
+                        if (!active()) return;
+                        await save("listing", { asin: record.asin, data });
+                        if (!active()) return;
+                        record.data = data;
+                        record.done = true;
+                        progress.value += 1;
+                        if (openRecord === record) showDetails(record);
+                        scheduleRefresh();
+                    }), 3), aborted]);
+                    if (!active()) return;
+                    if (keys.length) {
+                        const products = records.filter(record => record.data).map(record => record.data);
+                        async function applyMetrics(type, data) {
+                            await save("metrics", { type, data });
+                            if (!active()) return;
+                            Object.assign(state[type], data);
+                            updateMetrics();
+                        }
+                        status.textContent = "Finishing selected research details…";
+                        await Promise.race([api.renderExtras({
+                            products, researchSettings: settings, marketplace, searchTerm, page, summary, active,
+                            loadedPages: state.nextPage - from,
+                            rangeMetrics: {
+                                saveHistory: data => applyMetrics("history", data),
+                                saveEstimates: data => applyMetrics("estimates", data),
+                                saveSummary(data) { state.savedSummary = data; },
+                            },
+                        }), aborted]);
+                    }
+                }
+                if (!active()) return;
+                const loaded = state.nextPage - from;
+                state.finished = !failedPage;
+                if (state.finished) state.finishedAt = await save("finish", { summary: state.savedSummary }) || Date.now();
+                if (!active()) return;
+                if (failedPage) status.textContent = `Amazon page ${failedPage} could not be loaded. ${loaded} of ${to - from + 1} pages loaded. Click Start to retry.`;
+                else if (reachedEnd) status.textContent = `Amazon results ended on page ${state.lastPage}. ${loaded} ${loaded === 1 ? "page" : "pages"} loaded.`;
+                else status.textContent = `${loaded} ${loaded === 1 ? "page" : "pages"} loaded.`;
+            } catch (error) {
+                if (!error.stale) throw error;
+                changedInAnotherTab = true;
+                controller.abort();
+                status.textContent = "The saved range changed in another tab. Reload this search to open it again.";
+            } finally {
+                if (running === controller) {
+                    if (signal.aborted && !changedInAnotherTab) {
+                        status.textContent = replacement && state !== replacement ? "Refresh stopped. Your previous results are still available." :
+                            "Page range stopped. Click Start to continue.";
+                    }
+                    running = undefined;
+                    refresh();
+                }
+            }
+        }
+
+        return {
+            element: root,
+            run,
+            async restore(researchSettings) {
+                try {
+                    const saved = await checkpoint("read");
+                    if (!saved || !isActiveSearch()) return;
+                    savedId = saved.id;
+                    const recovered = await readState(saved, researchSettings(saved.keys, saved.from), isActiveSearch);
+                    if (!isActiveSearch()) return;
+                    state = recovered;
+                    applyExclusions(saved.exclusionText || "");
+                    refresh();
+                    await restoreSummary(recovered, isActiveSearch);
+                    return { id: saved.id, from: saved.from, to: saved.to, keys: saved.keys, finished: saved.finished };
+                } catch (error) {
+                    if (isActiveSearch() && !error.stale) showStorageUnavailable();
+                }
+            },
+            async consumeResume(id) {
+                try {
+                    return await checkpoint("consumeResume", { id });
+                } catch {
+                    return false;
+                }
+            },
+            hasSavedProgress() { return Boolean(savedId); },
+            async clearSavedProgress() {
+                if (savedId) await checkpoint("clear", { id: savedId });
+                savedId = undefined;
+                state = undefined;
+                applyExclusions("");
+                resetView();
+                root.hidden = true;
+                saveStatus.hidden = true;
+            },
+            stop() { running?.abort(); },
+            setVisible(visible, blocked) {
+                root.hidden = !visible || !state;
+                refreshResults.disabled = Boolean(blocked);
+                if (!root.hidden) queueWindow();
+                else closeImagePreview();
+                return !root.hidden;
+            },
+            dispose() {
+                running?.abort();
+                running = undefined;
+                clearTimeout(refreshTimer);
+                cancelAnimationFrame(animation);
+                resize.disconnect();
+                closeImagePreview();
+                previewEvents.abort();
+                imagePreview.remove();
+                api.unmount(summary);
+            },
+        };
+    }
+
+    globalThis.productorPageRange = { create };
+})();
