@@ -74,6 +74,18 @@
         return response.result;
     }
 
+    function waitForPageCooldown(signal) {
+        return new Promise(resolve => {
+            const timer = setTimeout(finish, 5_000 + Math.floor(Math.random() * 5_001));
+            function finish() {
+                clearTimeout(timer);
+                signal.removeEventListener("abort", finish);
+                resolve();
+            }
+            signal.addEventListener("abort", finish, { once: true });
+        });
+    }
+
     function create({ api, fetchPage, loadListing, onRefresh, isActiveSearch, page, marketplace, searchTerm }) {
         const root = element("section", "prdm-page-range");
         root.hidden = true;
@@ -561,7 +573,7 @@
         const resize = new ResizeObserver(queueWindow);
         resize.observe(viewport);
 
-        async function run({ from, to, settings, keys, progress, status, refreshExisting = false }) {
+        async function run({ from, to, settings, keys, progress, status, refreshExisting = false, randomCooldowns = false }) {
             const signature = JSON.stringify([from, to, keys]);
             const restart = refreshExisting || state?.signature !== signature || state.finished;
             const replacement = refreshExisting ? makeState({ from, to, keys, forceFresh: true, startedAt: Date.now() }, settings) : undefined;
@@ -601,7 +613,7 @@
                         const id = crypto.randomUUID();
                         const exclusionText = exclusionInput.value;
                         const saved = await checkpoint("start", { id, lease, expectedId: savedId,
-                            plan: { from, to, keys, forceFresh: refreshExisting, exclusionText }, firstPage });
+                            plan: { from, to, keys, forceFresh: refreshExisting, exclusionText, randomCooldowns }, firstPage });
                         savedId = id;
                         const writing = replacement || state;
                         writing.id = id;
@@ -610,7 +622,7 @@
                         if (exclusionInput.value !== exclusionText) saveExclusions(id, exclusionInput.value);
                     } else if (state.id && state.lease) {
                         const revision = exclusionRevision;
-                        const saved = await checkpoint("claim", { id: state.id, lease });
+                        const saved = await checkpoint("claim", { id: state.id, lease, randomCooldowns });
                         const recovered = await readState(saved, settings, active);
                         if (!active()) return;
                         resetView();
@@ -642,8 +654,14 @@
                 if (!active()) return;
                 progress.max = to - from + 1;
                 progress.value = state.nextPage - from;
+                let previousPageFetched = Boolean(firstPage);
                 while (active() && state.nextPage <= to && !state.lastPage) {
                     const sourcePage = state.nextPage;
+                    if (randomCooldowns && previousPageFetched) {
+                        status.textContent = `Cooling down before Amazon page ${sourcePage} of ${to}…`;
+                        await waitForPageCooldown(signal);
+                        if (!active()) return;
+                    }
                     status.textContent = `Loading Amazon page ${sourcePage} of ${to}…`;
                     try {
                         const result = await fetchPage(sourcePage, signal, state.forceFresh);
@@ -656,6 +674,7 @@
                         await save("page", page);
                         if (!active()) return;
                         applyPage(page);
+                        previousPageFetched = true;
                         progress.value = state.nextPage - from;
                         scheduleRefresh();
                     } catch (error) {
@@ -745,7 +764,8 @@
                     applyExclusions(saved.exclusionText || "");
                     refresh();
                     await restoreSummary(recovered, isActiveSearch);
-                    return { id: saved.id, from: saved.from, to: saved.to, keys: saved.keys, finished: saved.finished };
+                    return { id: saved.id, from: saved.from, to: saved.to, keys: saved.keys, finished: saved.finished,
+                        randomCooldowns: saved.randomCooldowns };
                 } catch (error) {
                     if (isActiveSearch() && !error.stale) showStorageUnavailable();
                 }

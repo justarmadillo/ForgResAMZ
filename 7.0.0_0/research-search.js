@@ -241,6 +241,12 @@
             return input;
         });
         rangeFrom.value = String(firstPage);
+        const cooldownLabel = makeElement("label", "", "text-sm");
+        const cooldownInput = makeElement("input");
+        cooldownInput.type = "checkbox";
+        cooldownInput.name = "randomCooldowns";
+        cooldownLabel.append(cooldownInput, "Automatic random cooldowns (from 5 to 10 seconds)");
+        rangeInputs.append(cooldownLabel);
         const rangeError = makeElement("span", "To page must be at or after From page.", "text-sm");
         rangeError.hidden = true;
         rangeInputs.append(rangeError);
@@ -437,7 +443,7 @@
             clearSaved.disabled = blocked;
             rangeError.hidden = !(rangeMode && from >= 1 && to >= 1 && to < from);
             rangeInputs.hidden = !rangeMode;
-            rangeFrom.disabled = rangeTo.disabled = !rangeMode || blocked;
+            rangeFrom.disabled = rangeTo.disabled = cooldownInput.disabled = !rangeMode || blocked;
             const rangeVisible = rangeResults.setVisible(rangeMode, blocked);
             for (const section of [list, toolbar, summary]) section.classList.toggle("prdm-range-grid-hidden", rangeVisible);
             const extraCount = extraChoices.querySelectorAll("input:checked").length;
@@ -501,7 +507,7 @@
                     stopRange.hidden = false;
                     const rangeRun = rangeResults.run({ from: rangeFrom.valueAsNumber, to: rangeTo.valueAsNumber,
                         settings: { ...selected, MIv2Token: settings.MIv2Token || "", SearchPage: true, rangeFrom: rangeFrom.valueAsNumber },
-                        keys, progress, status, refreshExisting });
+                        keys, progress, status, refreshExisting, randomCooldowns: cooldownInput.checked });
                     updateStart();
                     await rangeRun;
                     return;
@@ -573,6 +579,7 @@
             recovering = false;
             if (saved) {
                 applySavedPlan(saved);
+                cooldownInput.checked = saved.randomCooldowns === true;
                 status.textContent = saved.finished ? "Saved results restored." : "Saved progress restored. Click Start to resume.";
             }
             updateStart();

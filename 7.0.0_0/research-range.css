@@ -23,7 +23,7 @@
     white-space: nowrap;
 }
 
-.prdm-page-range-inputs input {
+.prdm-page-range-inputs input[type="number"] {
     width: 68px;
 }
 

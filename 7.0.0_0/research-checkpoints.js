@@ -132,9 +132,10 @@
         } else if (operation === "start" && (run?.id ?? null) === (message.expectedId ?? null)) {
             pages.delete(rows);
             listings.delete(rows);
-            const { from, to, keys, forceFresh, exclusionText = "" } = message.plan;
+            const { from, to, keys, forceFresh, exclusionText = "", randomCooldowns } = message.plan;
             const startedAt = Date.now();
-            result = { key, id, lease, from, to, keys, forceFresh, exclusionText, nextPage: from, finished: false, startedAt, updatedAt: startedAt };
+            result = { key, id, lease, from, to, keys, forceFresh, exclusionText, randomCooldowns: randomCooldowns === true,
+                nextPage: from, finished: false, startedAt, updatedAt: startedAt };
             if (message.firstPage?.number === from) savePage(pages, result, message.firstPage);
             runs.put(result);
         } else if (run?.id !== id || !run) {
@@ -149,6 +150,7 @@
         } else if (operation === "claim") {
             if (!run.finished) {
                 run.lease = lease;
+                if (typeof message.randomCooldowns === "boolean") run.randomCooldowns = message.randomCooldowns;
                 run.updatedAt = Date.now();
                 runs.put(run);
             }
