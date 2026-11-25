@@ -80,12 +80,17 @@ var p = function(token, asins, locale, days, reportErrors = false) {
             if (settings.ResearchEstimatedSales) merchandising.d(estimates, [{ asin }], panel);
         },
         async renderExtras({ products, metricsProducts = products, researchSettings, marketplace, searchTerm, page, loadedPages, summary, active, rangeMetrics,
-            restoredSummary, reportError }) {
+            restoredSummary, reportError, onProgress }) {
             const work = [];
+            function updateProgress(phase, completed, total) {
+                if (onProgress && active()) onProgress({ phase, completed, total });
+            }
             if (!restoredSummary && (researchSettings.ResearchCategoryBsrLast90Days || researchSettings.ResearchEstimatedSales)) {
                 const ranks = metricsProducts.filter(product => product.rank > 0);
                 const batchSize = rangeMetrics ? 50 : Math.max(1, ranks.length);
                 work.push((async () => {
+                    let completed = 0;
+                    if (ranks.length) updateProgress("metrics", completed, ranks.length);
                     for (let start = 0; active() && start < ranks.length; start += batchSize) {
                         const batch = ranks.slice(start, start + batchSize);
                         const context = `Listings ${start + 1}–${start + batch.length} of ${ranks.length}`;
@@ -96,10 +101,11 @@ var p = function(token, asins, locale, days, reportErrors = false) {
                                 .catch(async error => {
                                     if (active()) await reportError?.("Load BSR history", error || "No BSR history response returned", context);
                                     return null;
-                                }).then(data => {
-                                    if (!active() || !data) return;
-                                    if (rangeMetrics) return rangeMetrics.saveHistory(data);
-                                    merchandising.e(data);
+                                }).then(async data => {
+                                    if (!active() || !data) return false;
+                                    if (rangeMetrics) await rangeMetrics.saveHistory(data);
+                                    else merchandising.e(data);
+                                    return true;
                                 }));
                         }
                         if (researchSettings.ResearchEstimatedSales) {
@@ -109,21 +115,36 @@ var p = function(token, asins, locale, days, reportErrors = false) {
                                 .catch(async error => {
                                     if (active()) await reportError?.("Load estimated sales", error || "No sales estimates response returned", context);
                                     return null;
-                                }).then(data => {
-                                    if (!active() || !data) return;
-                                    if (rangeMetrics) return rangeMetrics.saveEstimates(data);
-                                    merchandising.d(data, metrics);
+                                }).then(async data => {
+                                    if (!active() || !data) return false;
+                                    if (rangeMetrics) await rangeMetrics.saveEstimates(data);
+                                    else merchandising.d(data, metrics);
+                                    return true;
                                 }));
                         }
-                        await Promise.all(requests);
+                        const successful = await Promise.all(requests);
+                        if (successful.every(Boolean)) {
+                            completed += batch.length;
+                            updateProgress("metrics", completed, ranks.length);
+                        }
                     }
                 })());
             }
             if (products.length && ["ResearchSummary", "ResearchPrice", "ResearchReviews", "ResearchEstimatedSales",
                 "ResearchOwnProduct", "ResearchFocusKeywords", "ResearchLongTailKeywords", "ResearchSuggestedKeywords"]
                 .some(key => researchSettings[key])) {
-                work.push(renderSummary(products, { settings: researchSettings, page, summary, active, restoredSummary, reportError,
-                    saveSummary: rangeMetrics?.saveSummary }, searchTerm, loadedPages));
+                const trackSummary = onProgress && !restoredSummary;
+                let summaryFailed = false;
+                if (trackSummary) updateProgress("summary", 0, 1);
+                const reportSummaryError = trackSummary && reportError ? (...args) => {
+                    summaryFailed = true;
+                    return reportError(...args);
+                } : reportError;
+                const rendered = renderSummary(products, { settings: researchSettings, page, summary, active, restoredSummary,
+                    reportError: reportSummaryError, saveSummary: rangeMetrics?.saveSummary }, searchTerm, loadedPages);
+                work.push(trackSummary ? Promise.resolve(rendered).then(() => {
+                    if (!summaryFailed) updateProgress("summary", 1, 1);
+                }) : rendered);
             }
             await Promise.all(work);
         },

@@ -78,19 +78,33 @@
         return response.result;
     }
 
-    function waitForPageCooldown(signal) {
+    function waitForPageCooldown(signal, onTick) {
         return new Promise(resolve => {
-            const timer = setTimeout(finish, 5_000 + Math.floor(Math.random() * 5_001));
+            const delay = 5_000 + Math.floor(Math.random() * 5_001);
+            const deadline = performance.now() + delay;
+            const timer = setTimeout(finish, delay);
+            let countdown;
+
+            function tick() {
+                const remaining = deadline - performance.now();
+                if (remaining <= 0) return;
+                const seconds = Math.ceil(remaining / 1_000);
+                onTick(seconds);
+                countdown = setTimeout(tick, remaining - (seconds - 1) * 1_000);
+            }
+
             function finish() {
                 clearTimeout(timer);
+                clearTimeout(countdown);
                 signal.removeEventListener("abort", finish);
                 resolve();
             }
             signal.addEventListener("abort", finish, { once: true });
+            tick();
         });
     }
 
-    function create({ api, fetchPage, loadListing, onRefresh, isActiveSearch, page, marketplace, searchTerm }) {
+    function create({ api, fetchPage, loadListing, onRefresh, onProgress = () => {}, isActiveSearch, page, marketplace, searchTerm }) {
         const root = element("section", "prdm-page-range");
         root.hidden = true;
         const heading = element("h2", "prdm-page-range-title", "Page range results");
@@ -481,6 +495,25 @@
             if (state.lastPage || state.nextPage === state.to + 1) return { lastPage: state.lastPage };
         }
 
+        function loadedPagesText(target) {
+            const count = target.nextPage - target.from;
+            return `${number.format(count)} ${count === 1 ? "page" : "pages"} loaded`;
+        }
+
+        function reportPageProgress(target, detail) {
+            onProgress({ phase: "pages", completed: target.nextPage - target.from, total: target.to - target.from + 1, detail });
+        }
+
+        function reportSavedProgress(target) {
+            if (!target.lastPage && target.nextPage <= target.to) {
+                reportPageProgress(target);
+                return;
+            }
+            const records = [...target.records.values()];
+            onProgress({ phase: "listings", completed: records.filter(record => record.done).length,
+                total: records.length, detail: loadedPagesText(target) });
+        }
+
         function makeState({ from, to, keys, forceFresh, nextPage = from, lastPage, finished, startedAt, finishedAt, completedThrough,
             updatedAt, history, estimates, errorCount = 0, summary: savedSummary }, settings) {
             return {
@@ -684,7 +717,7 @@
         const resize = new ResizeObserver(queueWindow);
         resize.observe(viewport);
 
-        async function run({ from, to, settings, keys, progress, status, refreshExisting = false, randomCooldowns = false }) {
+        async function run({ from, to, settings, keys, status, refreshExisting = false, randomCooldowns = false }) {
             if (staleRange) return;
             const signature = rangeSignature(from, to, keys);
             refreshExisting ||= pendingRefresh === signature;
@@ -704,12 +737,18 @@
             const { signal } = controller;
             const active = () => running === controller && !signal.aborted && isActiveSearch();
             const aborted = new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+            let pageProgressTarget;
+            function showPageProgress(target, detail) {
+                pageProgressTarget = target;
+                reportPageProgress(target, detail);
+            }
             let failedListing = false;
             try {
                 refresh();
                 let firstPage;
                 if (replacement) {
-                    status.textContent = `Refreshing Amazon page ${from} of ${to}…`;
+                    status.textContent = "";
+                    showPageProgress(replacement, `Refreshing Amazon page ${number.format(from)} of ${number.format(to)}`);
                     try {
                         firstPage = preparePage(await fetchPage(from, signal, true), from, replacement);
                     } catch (error) {
@@ -720,13 +759,19 @@
                         return;
                     }
                     if (!active()) return;
+                } else if (!extension && state.nextPage <= to && !state.lastPage) {
+                    status.textContent = "";
+                    showPageProgress(state);
                 }
                 try {
                     const lease = crypto.randomUUID();
                     if (extension) {
                         status.textContent = `Extending the run through Amazon page ${to}…`;
                         await extendRange(to, lease, randomCooldowns);
-                        if (isActiveSearch()) refresh();
+                        if (isActiveSearch()) {
+                            showPageProgress(state);
+                            refresh();
+                        }
                     } else if (restart) {
                         const id = crypto.randomUUID();
                         const exclusionText = exclusionInput.value;
@@ -756,7 +801,10 @@
                         refresh();
                         if (recovered.finished) {
                             await restoreSummary(recovered, active);
-                            if (active()) status.textContent = "Saved results restored.";
+                            if (active()) {
+                                onProgress({ phase: "complete" });
+                                status.textContent = "Saved results restored.";
+                            }
                             return;
                         }
                     }
@@ -785,17 +833,18 @@
                     refresh();
                 }
                 if (!active()) return;
-                progress.max = to - from + 1;
-                progress.value = state.nextPage - from;
+                status.textContent = "";
                 let previousPageFetched = Boolean(firstPage);
                 while (active() && state.nextPage <= to && !state.lastPage) {
                     const sourcePage = state.nextPage;
+                    const pageLabel = `Amazon page ${number.format(sourcePage)} of ${number.format(to)}`;
                     if (randomCooldowns && previousPageFetched) {
-                        status.textContent = `Cooling down before Amazon page ${sourcePage} of ${to}…`;
-                        await waitForPageCooldown(signal);
+                        await waitForPageCooldown(signal, seconds => {
+                            if (active()) showPageProgress(state, `Next request in ${seconds} s · ${pageLabel}`);
+                        });
                         if (!active()) return;
                     }
-                    status.textContent = `Loading Amazon page ${sourcePage} of ${to}…`;
+                    showPageProgress(state, `Loading ${pageLabel}`);
                     try {
                         const result = await fetchPage(sourcePage, signal, state.forceFresh);
                         if (!active()) return;
@@ -804,29 +853,29 @@
                         if (!active()) return;
                         applyPage(page);
                         previousPageFetched = true;
-                        progress.value = state.nextPage - from;
                         scheduleRefresh();
                     } catch (error) {
                         if (error.stale) throw error;
                         if (!active()) return;
                         await reportError(state, "Load search page", error, `Amazon page ${sourcePage}`);
-                        if (active()) {
-                            const loaded = state.nextPage - from;
-                            status.textContent = `Amazon page ${sourcePage} could not be loaded. ${loaded} of ${to - from + 1} pages loaded. Click Resume to retry.`;
-                        }
+                        if (active()) status.textContent = `Amazon page ${sourcePage} could not be loaded. Click Resume to retry.`;
                         return;
                     }
                 }
                 if (!active()) return;
+                pageProgressTarget = undefined;
                 const records = [...state.records.values()];
                 const report = (stage, error, context) => {
                     if (active()) return reportError(state, stage, error, context);
                 };
                 if (records.length) {
                     const pending = records.filter(record => !record.done);
-                    progress.max = records.length;
-                    progress.value = records.length - pending.length;
-                    status.textContent = `Loading ${keys.length ? "listing details" : "BSR and dates"} for ${number.format(records.length)} listings…`;
+                    let listingsProcessed = records.length - pending.length;
+                    const detail = loadedPagesText(state);
+                    function showListingProgress() {
+                        onProgress({ phase: "listings", completed: listingsProcessed, total: records.length, detail });
+                    }
+                    showListingProgress();
                     await Promise.race([api.runQueue(pending.map(record => async () => {
                         if (!active() || failedListing) return;
                         const context = `ASIN ${record.asin} · Amazon page ${record.sourcePage}`;
@@ -838,7 +887,8 @@
                             if (!active()) return;
                             record.data = data;
                             record.done = true;
-                            progress.value += 1;
+                            listingsProcessed += 1;
+                            showListingProgress();
                             if (openRecord === record) showDetails(record);
                             scheduleRefresh();
                         } catch (error) {
@@ -865,9 +915,10 @@
                             Object.assign(state[type], data);
                             updateMetrics();
                         }
-                        status.textContent = "Finishing selected research details…";
+                        onProgress({ phase: "extras" });
                         await Promise.race([api.renderExtras({
                             products, metricsProducts, researchSettings: settings, marketplace, searchTerm, page, summary, active,
+                            onProgress(event) { if (active()) onProgress(event); },
                             reportError(stage, error, context) {
                                 failedExtras = true;
                                 return report(stage, error, context);
@@ -886,11 +937,11 @@
                     }
                 }
                 if (!active()) return;
-                const loaded = state.nextPage - from;
                 state.finishedAt = await save("finish", { summary: state.savedSummary }) || Date.now();
                 if (!isActiveSearch()) return;
                 state.finished = true;
-                const loadedMessage = `${loaded} ${loaded === 1 ? "page" : "pages"} loaded.`;
+                onProgress({ phase: "complete" });
+                const loadedMessage = `${loadedPagesText(state)}. ${number.format(records.length)} ${records.length === 1 ? "listing" : "listings"} processed.`;
                 if (state.lastPage) status.textContent = `Amazon results ended on page ${state.lastPage}. ${loadedMessage}`;
                 else status.textContent = `${loadedMessage} Increase To page to extend this run.`;
             } catch (error) {
@@ -907,6 +958,7 @@
                 status.textContent = "The saved range changed in another tab. Reload this search to open it again.";
             } finally {
                 if (running === controller) {
+                    if (pageProgressTarget && isActiveSearch()) reportPageProgress(pageProgressTarget);
                     if (signal.aborted && canResume(from, to, keys)) {
                         status.textContent = pendingRefresh ? "Refresh paused. Click Resume to continue the refresh." :
                             "Page range paused. Click Resume to continue.";
@@ -936,6 +988,7 @@
                     showErrorLog();
                     refresh();
                     await restoreSummary(recovered, isActiveSearch);
+                    if (!recovered.finished && isActiveSearch()) reportSavedProgress(recovered);
                     return { id: saved.id, from: saved.from, to: saved.to, keys: saved.keys, finished: saved.finished,
                         lastPage: saved.lastPage, randomCooldowns: saved.randomCooldowns };
                 } catch (error) {

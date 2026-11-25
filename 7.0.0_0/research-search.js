@@ -43,6 +43,87 @@
         return element;
     }
 
+    function makeResearchProgress() {
+        const panel = makeElement("div", "", "prdm-research-progress");
+        const heading = makeElement("div", "", "prdm-research-progress-heading");
+        const stage = makeElement("span", "", "prdm-research-progress-stage");
+        const count = makeElement("span", "", "prdm-research-progress-count");
+        const detail = makeElement("div", "", "prdm-research-progress-detail");
+        const summary = makeElement("div", "", "prdm-research-progress-summary");
+        const bar = makeElement("progress");
+        const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 0 });
+        const stages = { pages: "Amazon pages", listings: "Listing details", extras: "Additional research" };
+        heading.append(stage, count);
+        panel.append(heading, bar, detail, summary);
+        panel.hidden = true;
+        let metrics;
+        let summaryStep;
+
+        function setText(element, text) {
+            if (element.textContent !== text) element.textContent = text;
+            element.hidden = !text;
+        }
+
+        function counts(completed, total, unit) {
+            return `${rankFormatter.format(completed)} of ${rankFormatter.format(total)} ${unit} ` +
+                `(${percent.format(Math.floor(completed * 100 / total) / 100)}) · ${rankFormatter.format(total - completed)} remaining`;
+        }
+
+        function reset() {
+            panel.hidden = true;
+            delete panel.dataset.phase;
+            metrics = undefined;
+            summaryStep = undefined;
+        }
+
+        function report(event) {
+            const { phase, total } = event;
+            if (phase === "complete") {
+                reset();
+                return;
+            }
+            if (phase === "extras") {
+                metrics = undefined;
+                summaryStep = undefined;
+            } else if (phase === "metrics") metrics = event;
+            else if (phase === "summary") summaryStep = event;
+            const activePhase = phase === "metrics" || phase === "summary" ? "extras" : phase;
+            const label = stages[activePhase];
+            const measuring = activePhase === "extras" ? metrics : event;
+            const amount = measuring?.total;
+            const done = measuring?.completed;
+            let countText = "";
+            if (amount > 0) {
+                const unit = activePhase === "pages" ? (amount === 1 ? "page loaded" : "pages loaded") :
+                    activePhase === "listings" ? (amount === 1 ? "listing processed" : "listings processed") :
+                        (amount === 1 ? "listing checked for metrics" : "listings checked for metrics");
+                countText = counts(done, amount, unit);
+                bar.max = amount;
+                bar.value = done;
+                bar.setAttribute("aria-valuetext", countText);
+            } else {
+                bar.removeAttribute("value");
+                bar.removeAttribute("aria-valuetext");
+                if (total === 0 && phase === "listings") countText = "No listings to process";
+            }
+            bar.hidden = amount === 0;
+            bar.setAttribute("aria-label", metrics && activePhase === "extras" ? "Listing metrics" : label);
+            if (panel.dataset.phase !== activePhase) panel.dataset.phase = activePhase;
+            setText(stage, label);
+            setText(count, countText);
+            setText(detail, event.detail || "");
+            setText(summary, activePhase === "extras" && summaryStep ?
+                (summaryStep.completed ? "Research summary ready" : "Research summary pending") : "");
+            panel.hidden = false;
+        }
+
+        function settle() {
+            if (!bar.hasAttribute("value")) bar.hidden = true;
+        }
+
+        return { panel, report, reset, settle };
+    }
+
     function makeFieldChoices(fields) {
         const group = makeElement("div", "", "flex flex-wrap gap-3");
         for (const [key, label] of fields) {
@@ -260,9 +341,7 @@
         const clearSaved = makeElement("button", "Clear saved progress", "btn btn-sm prdm-page-range-clear");
         clearSaved.type = "button";
         clearSaved.hidden = true;
-        const progress = makeElement("progress");
-        progress.setAttribute("aria-label", "Forger research progress");
-        progress.hidden = true;
+        const researchProgress = makeResearchProgress();
         const status = makeElement("span", "", "text-sm");
         status.setAttribute("role", "status");
         const toolbar = makeElement("div");
@@ -283,7 +362,7 @@
         const active = () => !disposed && location.href === page && root.isConnected && list.isConnected;
         const renderToolbar = settings => api.renderToolbar(toolbar, searchTerm, settings, sortByPastMonth);
         const rangeResults = globalThis.productorPageRange.create({
-            api, page, marketplace, searchTerm, isActiveSearch: active,
+            api, page, marketplace, searchTerm, isActiveSearch: active, onProgress: researchProgress.report,
             fetchPage: (pageNumber, signal, forceFresh) => readRangePage(searchUrl, pageNumber, signal, forceFresh),
             onRefresh: plan => startResearch(plan, true),
             async loadListing(record, keys, signal, forceFresh, reportError) {
@@ -322,8 +401,8 @@
         });
 
         start.disabled = true;
-        actions.append(start, pageCount, rangeInputs, clearSaved, progress, status);
-        form.append(choices, actions);
+        actions.append(start, pageCount, rangeInputs, clearSaved, status);
+        form.append(choices, actions, researchProgress.panel);
         root.append(form, pageErrorLog.element, toolbar, summary, rangeResults.element);
         list.before(root);
         renderToolbar({});
@@ -486,8 +565,9 @@
             moreLabel.textContent = extraCount ? `More research options (${extraCount} selected)` : "More research options";
         }
 
-        function updatePlan() {
+        function updatePlan(event) {
             const previous = start.textContent;
+            if (event.target !== cooldownInput) researchProgress.reset();
             updateStart();
             if (["Resume", "Extend run"].includes(previous) && start.textContent !== previous) status.textContent = "";
         }
@@ -495,7 +575,7 @@
         rangeInputs.addEventListener("input", updatePlan);
         form.addEventListener("change", event => {
             if (event.target === pageCount && (pageCount.value === "range" || !rangeInputs.hidden)) status.textContent = "";
-            updatePlan();
+            updatePlan(event);
             if (event.target === pageCount) scanCards();
         });
         clearSaved.addEventListener("click", async () => {
@@ -504,7 +584,10 @@
             updateStart();
             try {
                 await rangeResults.clearSavedProgress();
-                if (active()) status.textContent = "Saved progress cleared.";
+                if (active()) {
+                    researchProgress.reset();
+                    status.textContent = "Saved progress cleared.";
+                }
             } catch (error) {
                 if (active()) status.textContent = error.stale ? "The saved range changed in another tab. Reload this search to open it again." :
                     "Saved progress could not be cleared. Try again.";
@@ -558,8 +641,11 @@
             const needsListing = keys.some(key => !localFields.has(key));
             const needsRank = researchSettings.ResearchSummary || researchSettings.ResearchCategoryBsrLast90Days;
             const pending = [...byAsin].filter(([asin]) => !products.has(asin));
-            progress.max = byAsin.size || 1;
-            progress.value = byAsin.size - pending.length;
+            let completed = byAsin.size - pending.length;
+            const reportListings = () => researchProgress.report({ phase: "listings", completed, total: byAsin.size,
+                detail: `Amazon page ${rankFormatter.format(firstPage)}` });
+            status.textContent = "";
+            reportListings();
             await Promise.race([api.runQueue(pending.map(([asin, matchingEntries]) => async () => {
                 if (!runActive()) return;
                 let data;
@@ -587,12 +673,17 @@
                 const product = { ...data, asin, rank: data.rank || matchingEntries[0].rank || 0 };
                 for (const entry of matchingEntries) displayDetails(entry, product, researchSettings);
                 products.set(asin, product);
-                progress.value += 1;
+                completed += 1;
+                reportListings();
             }), 3), interrupted]);
             if (!runActive()) return;
 
+            researchProgress.report({ phase: "extras" });
             await Promise.race([api.renderExtras({ products: [...byAsin.keys()].map(asin => products.get(asin)),
                 researchSettings, marketplace, searchTerm, page, loadedPages: 1, summary, active: runActive,
+                onProgress(event) {
+                    if (runActive()) researchProgress.report(event);
+                },
                 reportError(stage, error, context) {
                     if (!runActive()) return;
                     reportError(stage, error, context);
@@ -602,7 +693,8 @@
             if (!runActive()) return;
             renderToolbar(researchSettings);
             pageRun.finished = true;
-            status.textContent = "Selected details loaded.";
+            researchProgress.report({ phase: "complete" });
+            status.textContent = `${rankFormatter.format(completed)} ${completed === 1 ? "listing" : "listings"} processed.`;
         }
 
         async function startResearch(saved, refreshExisting = false) {
@@ -615,16 +707,15 @@
             pauseResearch = rangeMode ? () => rangeResults.pause() : () => controller.abort();
             busy = true;
             updateStart();
-            progress.hidden = false;
-            progress.removeAttribute("value");
-            status.textContent = keys.length ? "Loading selected research details…" : "Loading Amazon result pages…";
+            researchProgress.reset();
+            status.textContent = "Preparing research…";
 
             try {
                 if (rangeMode) {
                     scanCards();
                     const rangeRun = rangeResults.run({ from: rangeFrom.valueAsNumber, to: rangeTo.valueAsNumber,
                         settings: { ...researchSettings, rangeFrom: rangeFrom.valueAsNumber },
-                        keys, progress, status, refreshExisting, randomCooldowns: cooldownInput.checked });
+                        keys, status, refreshExisting, randomCooldowns: cooldownInput.checked });
                     updateStart();
                     await rangeRun;
                 } else {
@@ -649,7 +740,7 @@
                     busy = false;
                     pauseResearch = undefined;
                     pausing = false;
-                    progress.hidden = true;
+                    researchProgress.settle();
                     updateStart();
                 }
             }
