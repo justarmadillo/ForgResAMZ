@@ -132,11 +132,12 @@
         const errors = transaction.objectStore("errors");
         const rows = IDBKeyRange.bound([key], [key, []]);
         const run = await resultOf(runs.get(key));
+        const targetChanged = message.expectedTo !== undefined && run?.to !== message.expectedTo;
         let result;
 
         if (operation === "read") {
             result = run;
-        } else if (operation === "start" && (run?.id ?? null) === (message.expectedId ?? null)) {
+        } else if (operation === "start" && !targetChanged && (run?.id ?? null) === (message.expectedId ?? null)) {
             pages.delete(rows);
             listings.delete(rows);
             errors.delete(rows);
@@ -170,7 +171,19 @@
         } else if (operation === "exclusions" && typeof message.text === "string") {
             run.exclusionText = message.text;
             runs.put(run);
+        } else if (operation === "extend") {
+            const { from, previousTo, to, keys, randomCooldowns } = message;
+            if (!run.finished || run.lastPage || run.from !== from || run.to !== previousTo ||
+                !Number.isSafeInteger(previousTo) || !Number.isSafeInteger(to) || to <= previousTo || run.nextPage !== previousTo + 1 ||
+                typeof lease !== "string" || !lease || lease === run.lease || !Array.isArray(keys) || !Array.isArray(run.keys) ||
+                keys.length !== run.keys.length || !run.keys.every((key, index) => key === keys[index])) return { stale: true };
+            Object.assign(run, { to, lease, completedThrough: previousTo, finished: false, updatedAt: Date.now() });
+            delete run.finishedAt;
+            if (typeof randomCooldowns === "boolean") run.randomCooldowns = randomCooldowns;
+            runs.put(run);
+            result = run;
         } else if (operation === "claim") {
+            if (targetChanged) return { stale: true };
             if (!run.finished) {
                 run.lease = lease;
                 if (typeof message.randomCooldowns === "boolean") run.randomCooldowns = message.randomCooldowns;

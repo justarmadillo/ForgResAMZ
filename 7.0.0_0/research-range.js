@@ -239,6 +239,7 @@
         let openRecord;
         let state;
         let savedId;
+        let savedTo;
         let running;
         let pendingRefresh;
         let staleRange = false;
@@ -474,11 +475,17 @@
             return !staleRange && (pendingRefresh === signature || (state?.signature === signature && !state.finished));
         }
 
-        function makeState({ from, to, keys, forceFresh, nextPage = from, lastPage, finished, startedAt, finishedAt,
+        function extensionPlan(from, to, keys) {
+            if (staleRange || !state?.finished || !Number.isSafeInteger(to) || to <= state.to ||
+                state.signature !== rangeSignature(from, state.to, keys)) return;
+            if (state.lastPage || state.nextPage === state.to + 1) return { lastPage: state.lastPage };
+        }
+
+        function makeState({ from, to, keys, forceFresh, nextPage = from, lastPage, finished, startedAt, finishedAt, completedThrough,
             updatedAt, history, estimates, errorCount = 0, summary: savedSummary }, settings) {
             return {
                 from, to, keys, settings, forceFresh, startedAt, updatedAt, finishedAt: finishedAt || (finished ? updatedAt : undefined),
-                signature: rangeSignature(from, to, keys), nextPage, lastPage, finished: Boolean(finished),
+                signature: rangeSignature(from, to, keys), nextPage, lastPage, finished: Boolean(finished), completedThrough,
                 records: new Map(), pageFingerprints: new Set(),
                 showListingDetails: keys.some(key => key !== "ResearchSummary" && key !== "ResearchSuggestedKeywords"),
                 history: Object.assign(Object.create(null), history), estimates: Object.assign(Object.create(null), estimates),
@@ -618,6 +625,19 @@
             }
         }
 
+        async function extendRange(to, lease, randomCooldowns) {
+            const target = state;
+            const { id, from, to: previousTo, keys } = target;
+            if (id && target.lease) {
+                const saved = await checkpoint("extend", { id, lease, from, previousTo, to, keys, randomCooldowns });
+                savedTo = saved.to;
+                target.lease = target.errorLease = saved.lease;
+                target.updatedAt = saved.updatedAt;
+            }
+            Object.assign(target, { to, signature: rangeSignature(from, to, keys), completedThrough: previousTo,
+                finished: false, finishedAt: undefined });
+        }
+
         function preparePage(result, number, target) {
             const fingerprint = result.records.map(record => record.asin).join(",");
             if (result.selectedPage && result.selectedPage !== number) throw new Error(`Amazon returned page ${result.selectedPage}`);
@@ -668,8 +688,10 @@
             if (staleRange) return;
             const signature = rangeSignature(from, to, keys);
             refreshExisting ||= pendingRefresh === signature;
+            const extension = !refreshExisting && extensionPlan(from, to, keys);
+            if (extension?.lastPage) return;
             pendingRefresh = refreshExisting ? signature : undefined;
-            const restart = refreshExisting || state?.signature !== signature || state.finished;
+            const restart = !extension && (refreshExisting || state?.signature !== signature || state.finished);
             const replacement = refreshExisting ? makeState({ from, to, keys, forceFresh: true, startedAt: Date.now() }, settings) : undefined;
             if (restart && !replacement) {
                 resetView();
@@ -701,12 +723,17 @@
                 }
                 try {
                     const lease = crypto.randomUUID();
-                    if (restart) {
+                    if (extension) {
+                        status.textContent = `Extending the run through Amazon page ${to}…`;
+                        await extendRange(to, lease, randomCooldowns);
+                        if (isActiveSearch()) refresh();
+                    } else if (restart) {
                         const id = crypto.randomUUID();
                         const exclusionText = exclusionInput.value;
-                        const saved = await checkpoint("start", { id, lease, expectedId: savedId,
+                        const saved = await checkpoint("start", { id, lease, expectedId: savedId, expectedTo: savedTo,
                             plan: { from, to, keys, forceFresh: refreshExisting, exclusionText, randomCooldowns }, firstPage });
                         savedId = id;
+                        savedTo = to;
                         const writing = replacement || state;
                         writing.id = id;
                         writing.lease = writing.errorLease = lease;
@@ -714,7 +741,7 @@
                         if (exclusionInput.value !== exclusionText) saveExclusions(id, exclusionInput.value);
                     } else if (state.id && state.lease) {
                         const revision = exclusionRevision;
-                        const saved = await checkpoint("claim", { id: state.id, lease, randomCooldowns });
+                        const saved = await checkpoint("claim", { id: state.id, lease, expectedTo: to, randomCooldowns });
                         state.errorLease = saved.lease;
                         const recovered = await readState(saved, settings, active);
                         if (!active()) return;
@@ -735,8 +762,12 @@
                     }
                 } catch (error) {
                     if (error.stale) throw error;
-                    if (active()) await reportError(state, replacement ? "Save refresh" :
+                    if (active()) await reportError(state, extension ? "Extend page range" : replacement ? "Save refresh" :
                         restart ? "Start saved run" : "Resume saved run", error);
+                    if (extension) {
+                        if (isActiveSearch()) status.textContent = "Could not extend the run. Click Extend run to try again.";
+                        return;
+                    }
                     if (replacement) {
                         if (active()) status.textContent = "Could not save the refresh. Click Resume to retry the refresh.";
                         return;
@@ -822,7 +853,10 @@
                         return;
                     }
                     if (keys.length) {
-                        const products = records.filter(record => record.data).map(record => record.data);
+                        const completed = records.filter(record => record.data);
+                        const products = completed.map(record => record.data);
+                        const metricsProducts = state.completedThrough == null ? products : completed
+                            .filter(record => record.sourcePage > state.completedThrough).map(record => record.data);
                         let failedExtras = false;
                         async function applyMetrics(type, data) {
                             if (!active()) return;
@@ -833,7 +867,7 @@
                         }
                         status.textContent = "Finishing selected research details…";
                         await Promise.race([api.renderExtras({
-                            products, researchSettings: settings, marketplace, searchTerm, page, summary, active,
+                            products, metricsProducts, researchSettings: settings, marketplace, searchTerm, page, summary, active,
                             reportError(stage, error, context) {
                                 failedExtras = true;
                                 return report(stage, error, context);
@@ -856,11 +890,13 @@
                 state.finishedAt = await save("finish", { summary: state.savedSummary }) || Date.now();
                 if (!isActiveSearch()) return;
                 state.finished = true;
-                if (state.lastPage && state.lastPage < to) status.textContent = `Amazon results ended on page ${state.lastPage}. ${loaded} ${loaded === 1 ? "page" : "pages"} loaded.`;
-                else status.textContent = `${loaded} ${loaded === 1 ? "page" : "pages"} loaded.`;
+                const loadedMessage = `${loaded} ${loaded === 1 ? "page" : "pages"} loaded.`;
+                if (state.lastPage) status.textContent = `Amazon results ended on page ${state.lastPage}. ${loadedMessage}`;
+                else status.textContent = `${loadedMessage} Increase To page to extend this run.`;
             } catch (error) {
-                if (!active()) return;
+                if (running !== controller || !isActiveSearch()) return;
                 if (!error.stale) {
+                    if (!active()) return;
                     await reportError(state, "Finish page range scan", error);
                     if (active()) status.textContent = "Page range could not finish. Click Resume to continue.";
                     return;
@@ -885,12 +921,14 @@
             element: root,
             run,
             canResume,
+            extensionPlan,
             isStale() { return staleRange; },
             async restore(researchSettings) {
                 try {
                     const saved = await checkpoint("read");
                     if (!saved || !isActiveSearch()) return;
                     savedId = saved.id;
+                    savedTo = saved.to;
                     const recovered = await readState(saved, researchSettings(saved.keys, saved.from), isActiveSearch);
                     if (!isActiveSearch()) return;
                     state = recovered;
@@ -899,7 +937,7 @@
                     refresh();
                     await restoreSummary(recovered, isActiveSearch);
                     return { id: saved.id, from: saved.from, to: saved.to, keys: saved.keys, finished: saved.finished,
-                        randomCooldowns: saved.randomCooldowns };
+                        lastPage: saved.lastPage, randomCooldowns: saved.randomCooldowns };
                 } catch (error) {
                     if (isActiveSearch() && !error.stale) showStorageUnavailable();
                 }
@@ -915,6 +953,7 @@
             async clearSavedProgress() {
                 if (savedId) await checkpoint("clear", { id: savedId });
                 savedId = undefined;
+                savedTo = undefined;
                 state = undefined;
                 pendingRefresh = undefined;
                 staleRange = false;

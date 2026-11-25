@@ -79,11 +79,11 @@ var p = function(token, asins, locale, days, reportErrors = false) {
             }
             if (settings.ResearchEstimatedSales) merchandising.d(estimates, [{ asin }], panel);
         },
-        async renderExtras({ products, researchSettings, marketplace, searchTerm, page, loadedPages, summary, active, rangeMetrics,
+        async renderExtras({ products, metricsProducts = products, researchSettings, marketplace, searchTerm, page, loadedPages, summary, active, rangeMetrics,
             restoredSummary, reportError }) {
             const work = [];
             if (!restoredSummary && (researchSettings.ResearchCategoryBsrLast90Days || researchSettings.ResearchEstimatedSales)) {
-                const ranks = products.filter(product => product.rank > 0);
+                const ranks = metricsProducts.filter(product => product.rank > 0);
                 const batchSize = rangeMetrics ? 50 : Math.max(1, ranks.length);
                 work.push((async () => {
                     for (let start = 0; active() && start < ranks.length; start += batchSize) {

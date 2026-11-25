@@ -251,7 +251,10 @@
         cooldownInput.name = "randomCooldowns";
         cooldownLabel.append(cooldownInput, "Automatic random cooldowns (from 5 to 10 seconds)");
         rangeInputs.append(cooldownLabel);
-        const rangeError = makeElement("span", "To page must be at or after From page.", "text-sm");
+        const rangeError = makeElement("span", "", "text-sm");
+        rangeError.id = "prdm-range-input-feedback";
+        rangeError.setAttribute("aria-live", "polite");
+        rangeTo.setAttribute("aria-describedby", rangeError.id);
         rangeError.hidden = true;
         rangeInputs.append(rangeError);
         const clearSaved = makeElement("button", "Clear saved progress", "btn btn-sm prdm-page-range-clear");
@@ -458,16 +461,22 @@
             const to = rangeTo.valueAsNumber;
             const validRange = Number.isSafeInteger(from) && Number.isSafeInteger(to) && from >= 1 && to >= from;
             const keys = selectedKeys();
+            const extension = rangeMode && validRange ? rangeResults.extensionPlan(from, to, keys) : undefined;
             const canResume = rangeMode ? validRange && rangeResults.canResume(from, to, keys) :
                 pageRun?.signature === JSON.stringify(keys) && !pageRun.finished;
             const blocked = busy || recovering;
             const staleRange = rangeMode && rangeResults.isStale();
-            start.textContent = pauseResearch ? (pausing ? "Pausing…" : "Pause") : (canResume ? "Resume" : "Start");
-            start.disabled = pauseResearch ? pausing : blocked || staleRange || (rangeMode ? !validRange : !keys.length);
+            const idleLabel = canResume ? "Resume" : extension ? "Extend run" : "Start";
+            const canStart = rangeMode ? validRange && !extension?.lastPage : keys.length > 0;
+            start.textContent = pauseResearch ? (pausing ? "Pausing…" : "Pause") : idleLabel;
+            start.disabled = pauseResearch ? pausing : blocked || staleRange || !canStart;
             pageCount.disabled = choices.disabled = blocked;
             clearSaved.hidden = !rangeMode || !rangeResults.hasSavedProgress();
             clearSaved.disabled = blocked || staleRange;
-            rangeError.hidden = !(rangeMode && from >= 1 && to >= 1 && to < from);
+            const invalidOrder = rangeMode && from >= 1 && to >= 1 && to < from;
+            rangeError.hidden = !invalidOrder && !extension?.lastPage;
+            rangeError.textContent = invalidOrder ? "To page must be at or after From page." :
+                extension?.lastPage ? `Amazon results end on page ${extension.lastPage}.` : "";
             rangeInputs.hidden = !rangeMode;
             rangeFrom.disabled = rangeTo.disabled = cooldownInput.disabled = !rangeMode || blocked;
             const rangeVisible = rangeResults.setVisible(rangeMode, blocked || staleRange);
@@ -478,9 +487,9 @@
         }
 
         function updatePlan() {
-            const wasResumable = start.textContent === "Resume";
+            const previous = start.textContent;
             updateStart();
-            if (wasResumable && start.textContent !== "Resume") status.textContent = "";
+            if (["Resume", "Extend run"].includes(previous) && start.textContent !== previous) status.textContent = "";
         }
 
         rangeInputs.addEventListener("input", updatePlan);
@@ -670,7 +679,9 @@
             if (saved) {
                 applySavedPlan(saved);
                 cooldownInput.checked = saved.randomCooldowns === true;
-                status.textContent = saved.finished ? "Saved results restored." : "Saved progress restored. Click Resume to continue.";
+                if (!saved.finished) status.textContent = "Saved progress restored. Click Resume to continue.";
+                else if (saved.lastPage) status.textContent = `Saved results restored. Amazon results ended on page ${saved.lastPage}.`;
+                else status.textContent = "Saved results restored. Increase To page to extend this run.";
             }
             updateStart();
             if (resume) startResearch(saved);
