@@ -103,7 +103,8 @@
         const saveStatus = element("p", "prdm-page-range-storage-status");
         saveStatus.setAttribute("role", "status");
         saveStatus.hidden = true;
-        const errorLog = globalThis.productorErrorLog.create();
+        const pendingErrorSaves = new Map();
+        const errorLog = globalThis.productorErrorLog.create({ onDelete: deleteError });
         const controls = element("div", "prdm-page-range-controls");
         const filters = element("div", "prdm-page-range-controls prdm-page-range-filters");
         const excludeLabel = element("label", "prdm-page-range-exclusions", "Exclude keywords");
@@ -239,6 +240,8 @@
         let state;
         let savedId;
         let running;
+        let pendingRefresh;
+        let staleRange = false;
         let refreshTimer;
         let animation;
 
@@ -462,11 +465,20 @@
             if (!refreshTimer) refreshTimer = setTimeout(refresh, 180);
         }
 
+        function rangeSignature(from, to, keys) {
+            return JSON.stringify([from, to, keys]);
+        }
+
+        function canResume(from, to, keys) {
+            const signature = rangeSignature(from, to, keys);
+            return !staleRange && (pendingRefresh === signature || (state?.signature === signature && !state.finished));
+        }
+
         function makeState({ from, to, keys, forceFresh, nextPage = from, lastPage, finished, startedAt, finishedAt,
             updatedAt, history, estimates, errorCount = 0, summary: savedSummary }, settings) {
             return {
                 from, to, keys, settings, forceFresh, startedAt, updatedAt, finishedAt: finishedAt || (finished ? updatedAt : undefined),
-                signature: JSON.stringify([from, to, keys]), nextPage, lastPage, finished: Boolean(finished),
+                signature: rangeSignature(from, to, keys), nextPage, lastPage, finished: Boolean(finished),
                 records: new Map(), pageFingerprints: new Set(),
                 showListingDetails: keys.some(key => key !== "ResearchSummary" && key !== "ResearchSuggestedKeywords"),
                 history: Object.assign(Object.create(null), history), estimates: Object.assign(Object.create(null), estimates),
@@ -478,8 +490,39 @@
             errorLog.reset(state.errors, {
                 count: Math.max(state.errors.length, state.errorCount + state.unsavedErrors.length),
                 historyUnavailable: state.legacyErrorLog && !state.errors.length,
-                status: state.errorLogStatus,
+                status: errorLogStatus(state),
             });
+        }
+
+        function errorLogStatus(target) {
+            return target.unsavedErrors.length ? "Some errors are available only in this tab." : target.errorLogStatus;
+        }
+
+        function dropError(target, entryId) {
+            const index = target.errors.findIndex(entry => entry.entryId === entryId);
+            if (index < 0) return;
+            target.errors.splice(index, 1);
+            const unsavedIndex = target.unsavedErrors.findIndex(entry => entry.entryId === entryId);
+            if (unsavedIndex >= 0) target.unsavedErrors.splice(unsavedIndex, 1);
+            else target.errorCount = Math.max(0, target.errorCount - 1);
+        }
+
+        async function deleteError({ at, entryId }) {
+            const target = state;
+            await pendingErrorSaves.get(entryId);
+            if (!target.unsavedErrors.some(entry => entry.entryId === entryId)) {
+                try {
+                    if (await checkpoint("deleteError", { id: target.id, at, entryId }) !== true) throw new Error();
+                } catch (error) {
+                    throw new Error(error?.stale ? "The saved range changed in another tab. Reload this search." :
+                        "Couldn’t delete this error. Try again.");
+                }
+            }
+            dropError(target, entryId);
+            if (state !== target && state?.id && state.id === target.id) dropError(state, entryId);
+            if (isActiveSearch() && (state === target || (state?.id && state.id === target.id))) {
+                errorLog.setStatus(errorLogStatus(state));
+            }
         }
 
         function reportError(target, stage, error, context, persist = true) {
@@ -488,17 +531,17 @@
             if (state === target && isActiveSearch()) errorLog.append(entry);
             function keepInTab() {
                 target.unsavedErrors.push(entry);
-                if (target.errorLogStatus === "Some errors are available only in this tab.") return;
-                target.errorLogStatus = "Some errors are available only in this tab.";
-                if (state === target && isActiveSearch()) showErrorLog();
+                if (state === target && isActiveSearch()) errorLog.setStatus(errorLogStatus(target));
             }
             if (!persist || !target.id || !target.errorLease) {
                 keepInTab();
                 return;
             }
-            return checkpoint("recordError", { id: target.id, lease: target.errorLease, entry }).then(() => {
+            const saved = checkpoint("recordError", { id: target.id, lease: target.errorLease, entry }).then(() => {
                 target.errorCount += 1;
-            }, keepInTab);
+            }, keepInTab).finally(() => pendingErrorSaves.delete(entry.entryId));
+            pendingErrorSaves.set(entry.entryId, saved);
+            return saved;
         }
 
         function resetView() {
@@ -516,15 +559,6 @@
             recovered.id = run.id;
             recovered.lease = recovered.errorLease = run.lease;
             recovered.legacyErrorLog = run.errorCount == null;
-            if (run.errorCount > 0) {
-                try {
-                    recovered.errors = await checkpoint("reportErrors", { id: run.id });
-                } catch (error) {
-                    if (error.stale) throw error;
-                    recovered.errorLogStatus = "Saved errors could not be loaded.";
-                    if (active()) await reportError(recovered, "Load saved error log", error);
-                }
-            }
             for (let from = run.from; from < run.nextPage && active(); from += 12) {
                 const batch = await checkpoint("pages", { id: run.id, from, to: Math.min(from + 11, run.nextPage - 1) });
                 for (const saved of batch) {
@@ -543,6 +577,16 @@
                 }
                 if (batch.length < 250) break;
                 after = batch.at(-1).asin;
+            }
+            if (run.errorCount > 0 && active()) {
+                try {
+                    recovered.errors = await checkpoint("reportErrors", { id: run.id });
+                    recovered.errorCount = recovered.errors.length;
+                } catch (error) {
+                    if (error.stale) throw error;
+                    recovered.errorLogStatus = "Saved errors could not be loaded.";
+                    if (active()) await reportError(recovered, "Load saved error log", error);
+                }
             }
             return recovered;
         }
@@ -621,7 +665,10 @@
         resize.observe(viewport);
 
         async function run({ from, to, settings, keys, progress, status, refreshExisting = false, randomCooldowns = false }) {
-            const signature = JSON.stringify([from, to, keys]);
+            if (staleRange) return;
+            const signature = rangeSignature(from, to, keys);
+            refreshExisting ||= pendingRefresh === signature;
+            pendingRefresh = refreshExisting ? signature : undefined;
             const restart = refreshExisting || state?.signature !== signature || state.finished;
             const replacement = refreshExisting ? makeState({ from, to, keys, forceFresh: true, startedAt: Date.now() }, settings) : undefined;
             if (restart && !replacement) {
@@ -635,10 +682,7 @@
             const { signal } = controller;
             const active = () => running === controller && !signal.aborted && isActiveSearch();
             const aborted = new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
-            let failedPage;
             let failedListing = false;
-            let reachedEnd;
-            let changedInAnotherTab = false;
             try {
                 refresh();
                 let firstPage;
@@ -649,7 +693,7 @@
                     } catch (error) {
                         if (active()) {
                             await reportError(state, "Refresh search page", error, `Amazon page ${from}`);
-                            if (active()) status.textContent = `Amazon page ${from} could not be refreshed. Your saved results are still available.`;
+                            if (active()) status.textContent = `Amazon page ${from} could not be refreshed. Click Resume to retry the refresh.`;
                         }
                         return;
                     }
@@ -677,7 +721,6 @@
                         if (state.unsavedErrors.length) {
                             recovered.unsavedErrors.push(...state.unsavedErrors);
                             recovered.errors.push(...state.unsavedErrors);
-                            recovered.errorLogStatus = "Some errors are available only in this tab.";
                         }
                         resetView();
                         state = recovered;
@@ -695,7 +738,7 @@
                     if (active()) await reportError(state, replacement ? "Save refresh" :
                         restart ? "Start saved run" : "Resume saved run", error);
                     if (replacement) {
-                        if (active()) status.textContent = "Could not save the refresh. Your previous results are still available.";
+                        if (active()) status.textContent = "Could not save the refresh. Click Resume to retry the refresh.";
                         return;
                     }
                     state.lease = undefined;
@@ -704,6 +747,7 @@
                 if (replacement && isActiveSearch()) {
                     resetView();
                     state = replacement;
+                    pendingRefresh = undefined;
                     saveStatus.hidden = true;
                     applyPage(firstPage);
                     showErrorLog();
@@ -735,12 +779,14 @@
                         if (error.stale) throw error;
                         if (!active()) return;
                         await reportError(state, "Load search page", error, `Amazon page ${sourcePage}`);
-                        failedPage = sourcePage;
-                        break;
+                        if (active()) {
+                            const loaded = state.nextPage - from;
+                            status.textContent = `Amazon page ${sourcePage} could not be loaded. ${loaded} of ${to - from + 1} pages loaded. Click Resume to retry.`;
+                        }
+                        return;
                     }
                 }
                 if (!active()) return;
-                reachedEnd = state.lastPage && state.lastPage < to;
                 const records = [...state.records.values()];
                 const report = (stage, error, context) => {
                     if (active()) return reportError(state, stage, error, context);
@@ -751,7 +797,7 @@
                     progress.value = records.length - pending.length;
                     status.textContent = `Loading ${keys.length ? "listing details" : "BSR and dates"} for ${number.format(records.length)} listings…`;
                     await Promise.race([api.runQueue(pending.map(record => async () => {
-                        if (!active()) return;
+                        if (!active() || failedListing) return;
                         const context = `ASIN ${record.asin} · Amazon page ${record.sourcePage}`;
                         try {
                             const data = await loadListing(record, keys, signal, state.forceFresh,
@@ -765,15 +811,21 @@
                             if (openRecord === record) showDetails(record);
                             scheduleRefresh();
                         } catch (error) {
-                            if (error.stale) throw error;
+                            if (error?.stale) throw error;
                             failedListing = true;
-                            await report("Process listing", error, context);
+                            if (!error?.reported) await report("Process listing", error, context);
                         }
                     }), 3), aborted]);
                     if (!active()) return;
+                    if (failedListing) {
+                        status.textContent = "Some listings could not be processed. Click Resume to retry.";
+                        return;
+                    }
                     if (keys.length) {
                         const products = records.filter(record => record.data).map(record => record.data);
+                        let failedExtras = false;
                         async function applyMetrics(type, data) {
+                            if (!active()) return;
                             await save("metrics", { type, data }, type);
                             if (!active()) return;
                             Object.assign(state[type], data);
@@ -781,41 +833,47 @@
                         }
                         status.textContent = "Finishing selected research details…";
                         await Promise.race([api.renderExtras({
-                            products, researchSettings: settings, marketplace, searchTerm, page, summary, active, reportError: report,
+                            products, researchSettings: settings, marketplace, searchTerm, page, summary, active,
+                            reportError(stage, error, context) {
+                                failedExtras = true;
+                                return report(stage, error, context);
+                            },
                             loadedPages: state.nextPage - from,
                             rangeMetrics: {
                                 saveHistory: data => applyMetrics("history", data),
                                 saveEstimates: data => applyMetrics("estimates", data),
-                                saveSummary(data) { state.savedSummary = data; },
+                                saveSummary(data) { if (active()) state.savedSummary = data; },
                             },
                         }), aborted]);
+                        if (active() && failedExtras) {
+                            status.textContent = "Some research details could not be loaded. Click Resume to retry.";
+                            return;
+                        }
                     }
                 }
                 if (!active()) return;
                 const loaded = state.nextPage - from;
-                state.finished = !failedPage && !failedListing;
-                if (state.finished) state.finishedAt = await save("finish", { summary: state.savedSummary }) || Date.now();
-                if (!active()) return;
-                if (failedPage) status.textContent = `Amazon page ${failedPage} could not be loaded. ${loaded} of ${to - from + 1} pages loaded. Click Start to retry.`;
-                else if (failedListing) status.textContent = "Some listings could not be processed. Click Start to retry.";
-                else if (reachedEnd) status.textContent = `Amazon results ended on page ${state.lastPage}. ${loaded} ${loaded === 1 ? "page" : "pages"} loaded.`;
+                state.finishedAt = await save("finish", { summary: state.savedSummary }) || Date.now();
+                if (!isActiveSearch()) return;
+                state.finished = true;
+                if (state.lastPage && state.lastPage < to) status.textContent = `Amazon results ended on page ${state.lastPage}. ${loaded} ${loaded === 1 ? "page" : "pages"} loaded.`;
                 else status.textContent = `${loaded} ${loaded === 1 ? "page" : "pages"} loaded.`;
             } catch (error) {
                 if (!active()) return;
                 if (!error.stale) {
                     await reportError(state, "Finish page range scan", error);
-                    if (active()) status.textContent = "Page range could not finish. Click Start to continue.";
+                    if (active()) status.textContent = "Page range could not finish. Click Resume to continue.";
                     return;
                 }
                 reportError(state, "Save page range scan", error, undefined, false);
-                changedInAnotherTab = true;
+                staleRange = true;
                 controller.abort();
                 status.textContent = "The saved range changed in another tab. Reload this search to open it again.";
             } finally {
                 if (running === controller) {
-                    if (signal.aborted && !changedInAnotherTab) {
-                        status.textContent = replacement && state !== replacement ? "Refresh stopped. Your previous results are still available." :
-                            "Page range stopped. Click Start to continue.";
+                    if (signal.aborted && canResume(from, to, keys)) {
+                        status.textContent = pendingRefresh ? "Refresh paused. Click Resume to continue the refresh." :
+                            "Page range paused. Click Resume to continue.";
                     }
                     running = undefined;
                     refresh();
@@ -826,6 +884,8 @@
         return {
             element: root,
             run,
+            canResume,
+            isStale() { return staleRange; },
             async restore(researchSettings) {
                 try {
                     const saved = await checkpoint("read");
@@ -856,16 +916,18 @@
                 if (savedId) await checkpoint("clear", { id: savedId });
                 savedId = undefined;
                 state = undefined;
+                pendingRefresh = undefined;
+                staleRange = false;
                 applyExclusions("");
                 resetView();
                 errorLog.reset();
                 root.hidden = true;
                 saveStatus.hidden = true;
             },
-            stop() { running?.abort(); },
+            pause() { running?.abort(); },
             setVisible(visible, blocked) {
                 root.hidden = !visible || !state;
-                refreshResults.disabled = Boolean(blocked);
+                refreshResults.disabled = Boolean(blocked || staleRange);
                 if (!root.hidden) queueWindow();
                 else closeImagePreview();
                 return !root.hidden;

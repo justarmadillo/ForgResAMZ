@@ -126,6 +126,7 @@ h1 {
 .productor-error-log-message, .productor-error-log-stack pre { white-space: pre-wrap; }
 .productor-error-log-stack pre { margin: 3px 0 0; }
 .productor-error-log button { margin-top: 6px; }
+.productor-error-log-delete-status { margin: 3px 0 0; color: var(--danger); }
 
 .run-confirmation {
     grid-column: 1 / -1;
@@ -158,7 +159,7 @@ button:disabled {
     cursor: default;
 }
 
-button.secondary {
+button.secondary, button.productor-error-log-delete {
     border-color: var(--border);
     background: var(--card);
     color: var(--foreground);
@@ -168,6 +169,8 @@ button.secondary:hover { border-color: var(--accent); }
 
 button.danger { color: var(--danger); }
 button.danger:hover { border-color: var(--danger); }
+button.productor-error-log-delete { color: var(--danger); }
+button.productor-error-log-delete:hover { border-color: var(--danger); }
 
 :focus-visible {
     outline: 2px solid var(--accent);

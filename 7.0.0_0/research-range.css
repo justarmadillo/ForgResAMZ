@@ -2,7 +2,6 @@
 .prdm-page-range [hidden],
 .prdm-page-range-inputs[hidden],
 .prdm-page-range-inputs [hidden],
-.prdm-page-range-stop[hidden],
 .prdm-page-range-clear[hidden],
 .prdm-range-image-preview[hidden],
 .prdm-range-grid-hidden {
@@ -312,4 +311,28 @@
 .productor-error-log-stack pre {
     margin: 4px 0 0;
     white-space: pre-wrap;
+}
+
+.productor-error-log-delete {
+    margin-top: 4px;
+    padding: 2px 6px;
+    border: 1px solid #a5bdbb;
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+
+.productor-error-log-delete:hover:enabled {
+    border-color: currentColor;
+}
+
+.productor-error-log-delete:disabled {
+    opacity: .65;
+    cursor: default;
+}
+
+.productor-error-log-entry .productor-error-log-delete-status {
+    margin-top: 3px;
 }

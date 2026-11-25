@@ -97,7 +97,7 @@
     }
 
     function renderErrorLog(run) {
-        const log = globalThis.productorErrorLog.create();
+        const log = globalThis.productorErrorLog.create({ onDelete: deleteError });
         const count = run.errorCount ?? 0;
         const retry = makeButton("Retry loading error log", "secondary");
         retry.hidden = true;
@@ -105,6 +105,18 @@
         log.reset([], { count });
         let loading = false;
         let loaded = false;
+
+        async function deleteError({ at, entryId }) {
+            const response = await chrome.runtime.sendMessage({
+                cmd: "productorRangeCheckpoint",
+                operation: "deleteError",
+                id: run.id,
+                key: run.key,
+                at,
+                entryId,
+            });
+            if (response?.result !== true) throw new Error(response?.error || "Couldn’t delete this error. Try again.");
+        }
 
         async function load() {
             if (loading || loaded) return;

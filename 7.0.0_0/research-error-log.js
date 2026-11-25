@@ -34,6 +34,7 @@
         const message = error?.message ?? error;
         return {
             at: Date.now(),
+            entryId: crypto.randomUUID(),
             stage,
             context,
             message: typeof message === "string" && message.trim() ? message : "Unknown error",
@@ -41,7 +42,7 @@
         };
     }
 
-    function create() {
+    function create({ onDelete } = {}) {
         const details = element("details", "productor-error-log");
         const summary = element("summary", "");
         const statusLine = element("p", "productor-error-log-status");
@@ -49,32 +50,80 @@
         const list = element("ol", "productor-error-log-entries");
         details.append(summary, statusLine, list);
         let count = 0;
-        let explicitStatus = false;
+        let historyUnavailable = false;
+        let status = "";
+        let rows = new Map();
 
         function updateSummary() {
             summary.textContent = `Error log (${count})`;
         }
 
-        function reset(entries = [], { historyUnavailable = false, count: total = entries.length, status = "" } = {}) {
-            count = total;
-            explicitStatus = Boolean(status);
-            updateSummary();
-            list.replaceChildren(...entries.map(renderEntry));
-            list.hidden = !entries.length;
+        function setStatus(text = "") {
+            status = text;
             statusLine.textContent = status || (historyUnavailable ? "Error history unavailable for this run." : "No errors recorded.");
-            statusLine.hidden = !status && !historyUnavailable && Boolean(entries.length);
+            statusLine.hidden = !status && !historyUnavailable && Boolean(rows.size);
+        }
+
+        function createRow(entry) {
+            const row = renderEntry(entry);
+            const remove = element("button", "productor-error-log-delete", "Delete error");
+            remove.type = "button";
+            const failure = element("p", "productor-error-log-delete-status");
+            failure.setAttribute("role", "alert");
+            failure.hidden = true;
+            row.append(remove, failure);
+            remove.addEventListener("click", async () => {
+                const hadFocus = document.activeElement === remove;
+                const shouldRestoreFocus = () => hadFocus && (document.activeElement === remove || document.activeElement === document.body);
+                remove.disabled = true;
+                failure.hidden = true;
+                try {
+                    await onDelete?.(entry);
+                } catch (error) {
+                    failure.textContent = error?.message || "Couldn’t delete this error. Try again.";
+                    failure.hidden = false;
+                    remove.disabled = false;
+                    if (shouldRestoreFocus()) remove.focus();
+                    return;
+                }
+                if (rows.get(entry.entryId) !== row) return;
+                const restoreFocus = shouldRestoreFocus();
+                const neighbor = row.nextElementSibling || row.previousElementSibling;
+                rows.delete(entry.entryId);
+                row.remove();
+                count -= 1;
+                updateSummary();
+                list.hidden = !rows.size;
+                setStatus(status);
+                if (restoreFocus) (neighbor?.querySelector(".productor-error-log-delete:not(:disabled)") || summary).focus();
+            });
+            return row;
+        }
+
+        function reset(entries = [], options = {}) {
+            const { count: total = entries.length, status: text } = options;
+            count = total;
+            historyUnavailable = Boolean(options.historyUnavailable);
+            rows = new Map(entries.map(entry => [entry.entryId, rows.get(entry.entryId) || createRow(entry)]));
+            list.replaceChildren(...rows.values());
+            list.hidden = !rows.size;
+            updateSummary();
+            setStatus(text);
         }
 
         function append(entry) {
             count += 1;
             updateSummary();
-            list.append(renderEntry(entry));
+            const row = createRow(entry);
+            rows.set(entry.entryId, row);
+            list.append(row);
             list.hidden = false;
-            statusLine.hidden = !explicitStatus;
+            historyUnavailable = false;
+            setStatus(status);
         }
 
         reset();
-        return { element: details, reset, append };
+        return { element: details, reset, append, setStatus };
     }
 
     globalThis.productorErrorLog = { create, entry };

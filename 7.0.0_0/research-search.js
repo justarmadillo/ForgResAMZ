@@ -254,9 +254,6 @@
         const rangeError = makeElement("span", "To page must be at or after From page.", "text-sm");
         rangeError.hidden = true;
         rangeInputs.append(rangeError);
-        const stopRange = makeElement("button", "Stop", "btn btn-sm prdm-page-range-stop");
-        stopRange.type = "button";
-        stopRange.hidden = true;
         const clearSaved = makeElement("button", "Clear saved progress", "btn btn-sm prdm-page-range-clear");
         clearSaved.type = "button";
         clearSaved.hidden = true;
@@ -274,7 +271,9 @@
         const queuedListings = [];
         let pendingListings = 0;
         let busy = false;
-        let hasPageReport = false;
+        let pauseResearch;
+        let pausing = false;
+        let pageRun;
         let recovering = true;
         let scanTimer;
         let disposed = false;
@@ -285,7 +284,6 @@
             fetchPage: (pageNumber, signal, forceFresh) => readRangePage(searchUrl, pageNumber, signal, forceFresh),
             onRefresh: plan => startResearch(plan, true),
             async loadListing(record, keys, signal, forceFresh, reportError) {
-                const lookup = forceFresh ? undefined : listingLookups.get(record.asin);
                 let data;
                 if (keys.some(key => !localFields.has(key))) {
                     const url = new URL(record.url);
@@ -293,20 +291,25 @@
                     const outcome = await requestProduct("researchProduct", { asin: record.asin, url: url.href,
                         isAdvertising: record.isAdvertising, fields: keys, forceFresh });
                     data = outcome.result;
-                    if (outcome.error || !data?.asin) await reportError("Load listing details", outcome.error || "No listing details returned");
-                }
-                if (!data?.asin && active() && !signal.aborted) {
+                    if (outcome.error || !data?.asin) {
+                        await reportError("Load listing details", outcome.error || "No listing details returned");
+                        if (!data?.asin) throw Object.assign(new Error("Listing details could not be loaded"), { reported: true });
+                    }
+                } else if (active() && !signal.aborted) {
                     let outcome;
                     if (forceFresh) outcome = await requestProduct("researchProductBasics", { asin: record.asin, forceFresh });
                     else {
-                        const waiting = lookup || getListingLookup(record.asin);
+                        const waiting = getListingLookup(record.asin, true);
                         drainListings();
                         outcome = await waiting.promise;
                     }
                     data = outcome.result;
-                    if (outcome.error || !data) await reportError("Load listing rank and date", outcome.error || "No listing rank or date response returned");
+                    if (outcome.error || !data) {
+                        await reportError("Load listing rank and date", outcome.error || "No listing rank or date response returned");
+                        if (!data) throw Object.assign(new Error("Listing data could not be loaded"), { reported: true });
+                    }
                 }
-                const cached = lookup?.result;
+                const cached = forceFresh ? undefined : listingLookups.get(record.asin)?.result;
                 return { ...data,
                     asin: record.asin, title: data?.title || record.title, sourcePage: record.sourcePage, position: record.position,
                     rank: Number(data?.rank || cached?.rank) || 0, publishedDate: data?.publishedDate || cached?.publishedDate,
@@ -314,17 +317,17 @@
                 };
             },
         });
-        stopRange.addEventListener("click", () => rangeResults.stop());
 
         start.disabled = true;
-        actions.append(start, pageCount, rangeInputs, stopRange, clearSaved, progress, status);
+        actions.append(start, pageCount, rangeInputs, clearSaved, progress, status);
         form.append(choices, actions);
         root.append(form, pageErrorLog.element, toolbar, summary, rangeResults.element);
         list.before(root);
         renderToolbar({});
 
-        function getListingLookup(asin) {
-            if (listingLookups.has(asin)) return listingLookups.get(asin);
+        function getListingLookup(asin, retryFailed = false) {
+            const previous = listingLookups.get(asin);
+            if (previous && !(retryFailed && previous.result === null)) return previous;
             const lookup = {};
             lookup.promise = new Promise(resolve => { lookup.resolve = resolve; });
             listingLookups.set(asin, lookup);
@@ -427,6 +430,7 @@
             active,
             dispose() {
                 disposed = true;
+                pauseResearch?.();
                 rangeResults.dispose();
                 list.classList.remove("prdm-range-grid-hidden");
                 observer.disconnect();
@@ -444,30 +448,45 @@
             },
         };
 
+        function selectedKeys() {
+            return [...choices.querySelectorAll("input:checked")].map(input => input.name);
+        }
+
         function updateStart() {
             const rangeMode = pageCount.value === "range";
             const from = rangeFrom.valueAsNumber;
             const to = rangeTo.valueAsNumber;
             const validRange = Number.isSafeInteger(from) && Number.isSafeInteger(to) && from >= 1 && to >= from;
+            const keys = selectedKeys();
+            const canResume = rangeMode ? validRange && rangeResults.canResume(from, to, keys) :
+                pageRun?.signature === JSON.stringify(keys) && !pageRun.finished;
             const blocked = busy || recovering;
-            start.disabled = blocked || (rangeMode ? !validRange : !choices.querySelector("input:checked"));
+            const staleRange = rangeMode && rangeResults.isStale();
+            start.textContent = pauseResearch ? (pausing ? "Pausing…" : "Pause") : (canResume ? "Resume" : "Start");
+            start.disabled = pauseResearch ? pausing : blocked || staleRange || (rangeMode ? !validRange : !keys.length);
             pageCount.disabled = choices.disabled = blocked;
             clearSaved.hidden = !rangeMode || !rangeResults.hasSavedProgress();
-            clearSaved.disabled = blocked;
+            clearSaved.disabled = blocked || staleRange;
             rangeError.hidden = !(rangeMode && from >= 1 && to >= 1 && to < from);
             rangeInputs.hidden = !rangeMode;
             rangeFrom.disabled = rangeTo.disabled = cooldownInput.disabled = !rangeMode || blocked;
-            const rangeVisible = rangeResults.setVisible(rangeMode, blocked);
-            pageErrorLog.element.hidden = rangeMode || !hasPageReport;
+            const rangeVisible = rangeResults.setVisible(rangeMode, blocked || staleRange);
+            pageErrorLog.element.hidden = rangeMode || !pageRun;
             for (const section of [list, toolbar, summary]) section.classList.toggle("prdm-range-grid-hidden", rangeVisible);
             const extraCount = extraChoices.querySelectorAll("input:checked").length;
             moreLabel.textContent = extraCount ? `More research options (${extraCount} selected)` : "More research options";
         }
 
-        rangeInputs.addEventListener("input", updateStart);
+        function updatePlan() {
+            const wasResumable = start.textContent === "Resume";
+            updateStart();
+            if (wasResumable && start.textContent !== "Resume") status.textContent = "";
+        }
+
+        rangeInputs.addEventListener("input", updatePlan);
         form.addEventListener("change", event => {
             if (event.target === pageCount && (pageCount.value === "range" || !rangeInputs.hidden)) status.textContent = "";
-            updateStart();
+            updatePlan();
             if (event.target === pageCount) scanCards();
         });
         clearSaved.addEventListener("click", async () => {
@@ -496,101 +515,147 @@
             moreOptions.open = Boolean(extraChoices.querySelector("input:checked"));
         }
 
+        async function runCurrentPage(keys, researchSettings, controller) {
+            const signature = JSON.stringify(keys);
+            if (pageRun?.signature !== signature || pageRun.finished) {
+                pageRun = { signature, products: new Map(), finished: false };
+                pageErrorLog.reset();
+            }
+            const { products } = pageRun;
+            const { signal } = controller;
+            const runActive = () => active() && !signal.aborted;
+            const interrupted = new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+            function reportError(stage, error, context) {
+                if (runActive()) pageErrorLog.append(globalThis.productorErrorLog.entry(stage, error, context));
+            }
+            function pauseForError(message) {
+                status.textContent = `${message} Click Resume to retry.`;
+                controller.abort();
+            }
+
+            api.unmount(summary);
+            api.unmount(toolbar);
+            renderToolbar({});
+            scanCards();
+
+            const byAsin = new Map();
+            for (const entry of entries.values()) {
+                prepareDetails(entry, researchSettings);
+                const previous = products.get(entry.asin);
+                if (previous) displayDetails(entry, previous, researchSettings);
+                if (!byAsin.has(entry.asin)) byAsin.set(entry.asin, []);
+                byAsin.get(entry.asin).push(entry);
+            }
+            const needsListing = keys.some(key => !localFields.has(key));
+            const needsRank = researchSettings.ResearchSummary || researchSettings.ResearchCategoryBsrLast90Days;
+            const pending = [...byAsin].filter(([asin]) => !products.has(asin));
+            progress.max = byAsin.size || 1;
+            progress.value = byAsin.size - pending.length;
+            await Promise.race([api.runQueue(pending.map(([asin, matchingEntries]) => async () => {
+                if (!runActive()) return;
+                let data;
+                const context = `ASIN ${asin} · Amazon page ${firstPage}`;
+                if (needsListing) {
+                    const { result, error } = await requestProduct("researchProduct", { asin, isAdvertising: matchingEntries[0].isAdvertising,
+                        url: new URL(`/dp/${asin}/?psc=1`, searchUrl).href, fields: keys });
+                    if (!runActive()) return;
+                    if (error || !result?.asin) reportError("Load listing details", error || "No listing details returned", context);
+                    if (result?.asin) data = result;
+                } else if (needsRank) {
+                    const lookup = getListingLookup(asin, true);
+                    drainListings();
+                    const { result, error } = await lookup.promise;
+                    if (!runActive()) return;
+                    if (error || !result) reportError("Load listing rank and date", error || "No listing rank or date response returned", context);
+                    if (result) data = { asin, rank: result.rank || 0 };
+                } else {
+                    data = { asin, rank: matchingEntries[0].rank || 0 };
+                }
+                if (!data) {
+                    pauseForError("Some listing details could not be loaded.");
+                    return;
+                }
+                const product = { ...data, asin, rank: data.rank || matchingEntries[0].rank || 0 };
+                for (const entry of matchingEntries) displayDetails(entry, product, researchSettings);
+                products.set(asin, product);
+                progress.value += 1;
+            }), 3), interrupted]);
+            if (!runActive()) return;
+
+            await Promise.race([api.renderExtras({ products: [...byAsin.keys()].map(asin => products.get(asin)),
+                researchSettings, marketplace, searchTerm, page, loadedPages: 1, summary, active: runActive,
+                reportError(stage, error, context) {
+                    if (!runActive()) return;
+                    reportError(stage, error, context);
+                    pauseForError("Some selected research details could not be loaded.");
+                },
+            }), interrupted]);
+            if (!runActive()) return;
+            renderToolbar(researchSettings);
+            pageRun.finished = true;
+            status.textContent = "Selected details loaded.";
+        }
+
         async function startResearch(saved, refreshExisting = false) {
             if (busy || recovering || !active() || (!refreshExisting && start.disabled)) return;
             if (refreshExisting) applySavedPlan(saved);
             const rangeMode = pageCount.value === "range";
-            const keys = saved?.keys ?? [...choices.querySelectorAll("input:checked")].map(input => input.name);
-            const selected = Object.fromEntries(keys.map(key => [key, true]));
-            const reportError = (stage, error, context) => {
-                if (active()) pageErrorLog.append(globalThis.productorErrorLog.entry(stage, error, context));
-            };
-            if (!rangeMode) {
-                pageErrorLog.reset();
-                hasPageReport = true;
-            }
+            const keys = saved?.keys ?? selectedKeys();
+            const researchSettings = { ...Object.fromEntries(keys.map(key => [key, true])), MIv2Token: settings.MIv2Token || "", SearchPage: true };
+            const controller = rangeMode ? undefined : new AbortController();
+            pauseResearch = rangeMode ? () => rangeResults.pause() : () => controller.abort();
             busy = true;
             updateStart();
             progress.hidden = false;
             progress.removeAttribute("value");
             status.textContent = keys.length ? "Loading selected research details…" : "Loading Amazon result pages…";
 
-            let missing = 0;
             try {
                 if (rangeMode) {
                     scanCards();
-                    stopRange.hidden = false;
                     const rangeRun = rangeResults.run({ from: rangeFrom.valueAsNumber, to: rangeTo.valueAsNumber,
-                        settings: { ...selected, MIv2Token: settings.MIv2Token || "", SearchPage: true, rangeFrom: rangeFrom.valueAsNumber },
+                        settings: { ...researchSettings, rangeFrom: rangeFrom.valueAsNumber },
                         keys, progress, status, refreshExisting, randomCooldowns: cooldownInput.checked });
                     updateStart();
                     await rangeRun;
-                    return;
+                } else {
+                    const pageAttempt = runCurrentPage(keys, researchSettings, controller);
+                    updateStart();
+                    await pageAttempt;
                 }
-
-                api.unmount(summary);
-                api.unmount(toolbar);
-                renderToolbar({});
-                scanCards();
-
-                const researchSettings = { ...selected, MIv2Token: settings.MIv2Token || "", SearchPage: true };
-                const byAsin = new Map();
-                for (const entry of entries.values()) {
-                    prepareDetails(entry, researchSettings);
-                    if (!byAsin.has(entry.asin)) byAsin.set(entry.asin, []);
-                    byAsin.get(entry.asin).push(entry);
-                }
-                const needsListing = keys.some(key => !localFields.has(key));
-                const needsRank = selected.ResearchSummary || selected.ResearchCategoryBsrLast90Days;
-                const products = [];
-                progress.max = byAsin.size || 1;
-                progress.value = 0;
-                await api.runQueue([...byAsin].map(([asin, matchingEntries]) => async () => {
-                    if (!active()) return;
-                    let data;
-                    const context = `ASIN ${asin} · Amazon page ${firstPage}`;
-                    if (needsListing) {
-                        const { result: listing, error } = await requestProduct("researchProduct", { asin, isAdvertising: matchingEntries[0].isAdvertising,
-                            url: new URL(`/dp/${asin}/?psc=1`, searchUrl).href, fields: keys });
-                        if (error || !listing?.asin) reportError("Load listing details", error || "No listing details returned", context);
-                        if (listing?.asin) data = listing;
-                    } else if (needsRank) {
-                        const { result, error } = await listingLookups.get(asin).promise;
-                        if (error || !result) reportError("Load listing rank and date", error || "No listing rank or date response returned", context);
-                        data = { asin, rank: result?.rank || 0 };
-                    } else {
-                        data = { asin, rank: matchingEntries[0].rank || 0 };
-                    }
-                    if (!active()) return;
-                    if (data) products.push({ ...data, asin, rank: data.rank || matchingEntries[0].rank || 0 });
-                    else missing += 1;
-                    for (const entry of matchingEntries) displayDetails(entry, data, researchSettings);
-                    progress.value += 1;
-                }), 3);
-                if (!active()) return;
-                await api.renderExtras({ products, researchSettings, marketplace, searchTerm, page, loadedPages: 1, summary, active, reportError });
-                if (active()) renderToolbar(researchSettings);
             } catch (error) {
                 console.error("[Productor] Could not finish search research", error);
-                if (!rangeMode) reportError("Finish current page research", error, `Amazon page ${firstPage}`);
-                if (active()) status.textContent = rangeMode ? "Page range could not finish. Click Start to continue." :
-                    "Some details could not be loaded. Click Start to retry.";
-                return;
+                if (!active()) return;
+                if (rangeMode) {
+                    const next = rangeResults.canResume(rangeFrom.valueAsNumber, rangeTo.valueAsNumber, keys) ? "Resume" : "Start";
+                    status.textContent = `Page range could not finish. Click ${next} to retry.`;
+                } else if (!controller.signal.aborted) {
+                    pageErrorLog.append(globalThis.productorErrorLog.entry("Finish current page research", error, `Amazon page ${firstPage}`));
+                    controller.abort();
+                    status.textContent = "Some details could not be loaded. Click Resume to retry.";
+                }
             } finally {
                 if (active()) {
+                    if (!rangeMode && pausing) status.textContent = "Current page research paused. Click Resume to continue.";
                     busy = false;
+                    pauseResearch = undefined;
+                    pausing = false;
                     progress.hidden = true;
-                    stopRange.hidden = true;
                     updateStart();
                 }
-            }
-            if (active()) {
-                status.textContent = missing ? `Details unavailable for ${missing} ${missing === 1 ? "listing" : "listings"}.` : "Selected details loaded.";
             }
         }
 
         form.addEventListener("submit", event => {
             event.preventDefault();
+            if (pauseResearch) {
+                if (pausing) return;
+                pausing = true;
+                status.textContent = "Pausing research…";
+                updateStart();
+                pauseResearch();
+                return;
+            }
             startResearch();
         });
 
@@ -605,7 +670,7 @@
             if (saved) {
                 applySavedPlan(saved);
                 cooldownInput.checked = saved.randomCooldowns === true;
-                status.textContent = saved.finished ? "Saved results restored." : "Saved progress restored. Click Start to resume.";
+                status.textContent = saved.finished ? "Saved results restored." : "Saved progress restored. Click Resume to continue.";
             }
             updateStart();
             if (resume) startResearch(saved);

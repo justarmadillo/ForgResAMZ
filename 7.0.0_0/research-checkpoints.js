@@ -66,10 +66,11 @@
         }
     }
 
-    async function handlePopup({ operation, key, id }) {
-        if (operation === "delete" || operation === "reportErrors") {
+    async function handlePopup(message) {
+        const { operation, key, id } = message;
+        if (["delete", "reportErrors", "deleteError"].includes(operation)) {
             if (typeof key !== "string" || typeof id !== "string" || searchKey(key) !== key) return { error: "Invalid saved run." };
-            const response = await handle(key, { operation: operation === "delete" ? "clear" : operation, id });
+            const response = await handle(key, { ...message, operation: operation === "delete" ? "clear" : operation });
             if (response.stale) return { error: "This saved run changed. Reopen the popup to refresh the list." };
             return operation === "delete" ? { result: true } : response;
         }
@@ -153,9 +154,19 @@
             errors.delete(rows);
             runs.delete(key);
         } else if (operation === "reportErrors") {
-            result = (await resultOf(errors.getAll(rows))).map(({ at, stage, context, message, stack }) => ({
-                at, stage, context, message, stack,
+            result = (await resultOf(errors.getAll(rows))).map(({ at, entryId, stage, context, message, stack }) => ({
+                at, entryId, stage, context, message, stack,
             }));
+        } else if (operation === "deleteError") {
+            const { at, entryId } = message;
+            if (!Number.isFinite(at) || typeof entryId !== "string" || !entryId) return { result: false };
+            const errorKey = [key, at, entryId];
+            if (await resultOf(errors.getKey(errorKey))) {
+                errors.delete(errorKey);
+                run.errorCount = Math.max(0, (run.errorCount || 0) - 1);
+                runs.put(run);
+            }
+            result = true;
         } else if (operation === "exclusions" && typeof message.text === "string") {
             run.exclusionText = message.text;
             runs.put(run);
@@ -176,9 +187,10 @@
         } else if (run.lease !== lease) {
             return { stale: true };
         } else if (operation === "recordError") {
-            const { at, stage, context, message: description, stack } = message.entry || {};
+            const { at, entryId, stage, context, message: description, stack } = message.entry || {};
             if (!Number.isFinite(at) || typeof stage !== "string" || typeof description !== "string") return { stale: true };
-            errors.add({ key, at, entryId: crypto.randomUUID(), stage: stage.slice(0, 100),
+            result = typeof entryId === "string" && entryId.length === 36 ? entryId : crypto.randomUUID();
+            errors.add({ key, at, entryId: result, stage: stage.slice(0, 100),
                 context: typeof context === "string" ? context.slice(0, 300) : undefined,
                 message: description.slice(0, 2000), stack: typeof stack === "string" ? stack.slice(0, 8000) : undefined });
             run.errorCount = (run.errorCount || 0) + 1;
@@ -209,13 +221,15 @@
     chrome.runtime.onMessage.addListener((message, sender, reply) => {
         if (message?.cmd !== command) return false;
         const { operation } = message;
-        if (["list", "open", "delete"].includes(operation) || (operation === "reportErrors" && sender.url === popupUrl)) {
+        if (["list", "open", "delete"].includes(operation) ||
+            (["reportErrors", "deleteError"].includes(operation) && sender.url === popupUrl)) {
             if (sender.id !== chrome.runtime.id || sender.url !== popupUrl) return false;
             const errors = {
                 list: "Saved progress could not be loaded. Try reopening the popup.",
                 open: "This Amazon search could not be opened. Try again.",
                 delete: "This saved run could not be deleted. Try again.",
                 reportErrors: "The error log could not be loaded. Try again.",
+                deleteError: "Couldn’t delete this error. Try again.",
             };
             handlePopup(message).then(reply, () => reply({ error: errors[operation] }));
             return true;
