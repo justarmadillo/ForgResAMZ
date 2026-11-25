@@ -101,6 +101,32 @@ h1 {
     gap: 4px;
 }
 
+.productor-error-log {
+    grid-column: 1 / -1;
+    min-width: 0;
+    border-top: 1px solid var(--border);
+    padding-top: 6px;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+.productor-error-log summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.productor-error-log-status, .productor-error-log-entries {
+    margin: 6px 0 0;
+}
+
+.productor-error-log-entries { padding-left: 20px; }
+.productor-error-log-entry + .productor-error-log-entry { margin-top: 7px; }
+.productor-error-log-meta, .productor-error-log-message { margin: 0; }
+.productor-error-log-meta, .productor-error-log-status { color: var(--muted); }
+.productor-error-log-message, .productor-error-log-stack pre { white-space: pre-wrap; }
+.productor-error-log-stack pre { margin: 3px 0 0; }
+.productor-error-log button { margin-top: 6px; }
+
 .run-confirmation {
     grid-column: 1 / -1;
     display: flex;

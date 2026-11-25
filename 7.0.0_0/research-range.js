@@ -70,7 +70,11 @@
             error.stale = true;
             throw error;
         }
-        if (!response || response.unavailable) throw new Error("Checkpoint storage unavailable");
+        if (!response || response.unavailable) {
+            const error = new Error(response?.error?.message || "Checkpoint storage unavailable");
+            if (response?.error?.stack) error.stack = response.error.stack;
+            throw error;
+        }
         return response.result;
     }
 
@@ -99,6 +103,7 @@
         const saveStatus = element("p", "prdm-page-range-storage-status");
         saveStatus.setAttribute("role", "status");
         saveStatus.hidden = true;
+        const errorLog = globalThis.productorErrorLog.create();
         const controls = element("div", "prdm-page-range-controls");
         const filters = element("div", "prdm-page-range-controls prdm-page-range-filters");
         const excludeLabel = element("label", "prdm-page-range-exclusions", "Exclude keywords");
@@ -149,7 +154,7 @@
         detailsHeader.append(detailsTitle, closeDetails);
         details.append(detailsHeader, detailsBody);
         const summary = element("div");
-        root.append(heading, countLabel, collection, saveStatus, filters, controls, tableWrapper, empty, details, summary);
+        root.append(heading, countLabel, collection, saveStatus, errorLog.element, filters, controls, tableWrapper, empty, details, summary);
 
         const imagePreview = element("div", "prdm-range-image-preview");
         imagePreview.id = "productor-range-image-preview";
@@ -458,15 +463,42 @@
         }
 
         function makeState({ from, to, keys, forceFresh, nextPage = from, lastPage, finished, startedAt, finishedAt,
-            updatedAt, history, estimates, summary: savedSummary }, settings) {
+            updatedAt, history, estimates, errorCount = 0, summary: savedSummary }, settings) {
             return {
                 from, to, keys, settings, forceFresh, startedAt, updatedAt, finishedAt: finishedAt || (finished ? updatedAt : undefined),
                 signature: JSON.stringify([from, to, keys]), nextPage, lastPage, finished: Boolean(finished),
                 records: new Map(), pageFingerprints: new Set(),
                 showListingDetails: keys.some(key => key !== "ResearchSummary" && key !== "ResearchSuggestedKeywords"),
                 history: Object.assign(Object.create(null), history), estimates: Object.assign(Object.create(null), estimates),
-                savedSummary,
+                savedSummary, errorCount, errors: [], unsavedErrors: [],
             };
+        }
+
+        function showErrorLog() {
+            errorLog.reset(state.errors, {
+                count: Math.max(state.errors.length, state.errorCount + state.unsavedErrors.length),
+                historyUnavailable: state.legacyErrorLog && !state.errors.length,
+                status: state.errorLogStatus,
+            });
+        }
+
+        function reportError(target, stage, error, context, persist = true) {
+            const entry = globalThis.productorErrorLog.entry(stage, error, context);
+            target.errors.push(entry);
+            if (state === target && isActiveSearch()) errorLog.append(entry);
+            function keepInTab() {
+                target.unsavedErrors.push(entry);
+                if (target.errorLogStatus === "Some errors are available only in this tab.") return;
+                target.errorLogStatus = "Some errors are available only in this tab.";
+                if (state === target && isActiveSearch()) showErrorLog();
+            }
+            if (!persist || !target.id || !target.errorLease) {
+                keepInTab();
+                return;
+            }
+            return checkpoint("recordError", { id: target.id, lease: target.errorLease, entry }).then(() => {
+                target.errorCount += 1;
+            }, keepInTab);
         }
 
         function resetView() {
@@ -482,7 +514,17 @@
         async function readState(run, settings, active) {
             const recovered = makeState(run, settings);
             recovered.id = run.id;
-            recovered.lease = run.lease;
+            recovered.lease = recovered.errorLease = run.lease;
+            recovered.legacyErrorLog = run.errorCount == null;
+            if (run.errorCount > 0) {
+                try {
+                    recovered.errors = await checkpoint("reportErrors", { id: run.id });
+                } catch (error) {
+                    if (error.stale) throw error;
+                    recovered.errorLogStatus = "Saved errors could not be loaded.";
+                    if (active()) await reportError(recovered, "Load saved error log", error);
+                }
+            }
             for (let from = run.from; from < run.nextPage && active(); from += 12) {
                 const batch = await checkpoint("pages", { id: run.id, from, to: Math.min(from + 11, run.nextPage - 1) });
                 for (const saved of batch) {
@@ -517,7 +559,7 @@
             saveStatus.hidden = false;
         }
 
-        async function save(operation, parameters) {
+        async function save(operation, parameters, context) {
             const writing = state;
             if (!writing.id || !writing.lease) return;
             try {
@@ -525,13 +567,18 @@
             } catch (error) {
                 if (error.stale) throw error;
                 writing.lease = undefined;
-                if (state === writing && isActiveSearch()) showStorageUnavailable();
+                if (state === writing && isActiveSearch()) {
+                    showStorageUnavailable();
+                    await reportError(writing, `Save checkpoint (${operation})`, error, context);
+                }
             }
         }
 
         function preparePage(result, number, target) {
             const fingerprint = result.records.map(record => record.asin).join(",");
-            if (!fingerprint || target.pageFingerprints.has(fingerprint) || (result.selectedPage && result.selectedPage !== number)) return;
+            if (result.selectedPage && result.selectedPage !== number) throw new Error(`Amazon returned page ${result.selectedPage}`);
+            if (!fingerprint) throw new Error("Amazon returned no product listings");
+            if (target.pageFingerprints.has(fingerprint)) throw new Error("Amazon returned the same listings as an earlier page");
             const records = [];
             const seen = new Set();
             for (const record of result.records) {
@@ -581,31 +628,32 @@
                 resetView();
                 state = makeState({ from, to, keys, startedAt: Date.now() }, settings);
                 saveStatus.hidden = true;
+                showErrorLog();
             }
             const controller = new AbortController();
             running = controller;
             const { signal } = controller;
             const active = () => running === controller && !signal.aborted && isActiveSearch();
             const aborted = new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
-            refresh();
-
             let failedPage;
+            let failedListing = false;
             let reachedEnd;
             let changedInAnotherTab = false;
             try {
+                refresh();
                 let firstPage;
                 if (replacement) {
                     status.textContent = `Refreshing Amazon page ${from} of ${to}…`;
                     try {
                         firstPage = preparePage(await fetchPage(from, signal, true), from, replacement);
-                    } catch {
-                        // Keep the last snapshot if Amazon cannot return the first refreshed page.
-                    }
-                    if (!active()) return;
-                    if (!firstPage) {
-                        status.textContent = `Amazon page ${from} could not be refreshed. Your saved results are still available.`;
+                    } catch (error) {
+                        if (active()) {
+                            await reportError(state, "Refresh search page", error, `Amazon page ${from}`);
+                            if (active()) status.textContent = `Amazon page ${from} could not be refreshed. Your saved results are still available.`;
+                        }
                         return;
                     }
+                    if (!active()) return;
                 }
                 try {
                     const lease = crypto.randomUUID();
@@ -617,17 +665,24 @@
                         savedId = id;
                         const writing = replacement || state;
                         writing.id = id;
-                        writing.lease = lease;
+                        writing.lease = writing.errorLease = lease;
                         writing.startedAt = saved?.startedAt || writing.startedAt;
                         if (exclusionInput.value !== exclusionText) saveExclusions(id, exclusionInput.value);
                     } else if (state.id && state.lease) {
                         const revision = exclusionRevision;
                         const saved = await checkpoint("claim", { id: state.id, lease, randomCooldowns });
+                        state.errorLease = saved.lease;
                         const recovered = await readState(saved, settings, active);
                         if (!active()) return;
+                        if (state.unsavedErrors.length) {
+                            recovered.unsavedErrors.push(...state.unsavedErrors);
+                            recovered.errors.push(...state.unsavedErrors);
+                            recovered.errorLogStatus = "Some errors are available only in this tab.";
+                        }
                         resetView();
                         state = recovered;
                         if (revision === exclusionRevision) applyExclusions(saved.exclusionText || "");
+                        showErrorLog();
                         refresh();
                         if (recovered.finished) {
                             await restoreSummary(recovered, active);
@@ -637,6 +692,8 @@
                     }
                 } catch (error) {
                     if (error.stale) throw error;
+                    if (active()) await reportError(state, replacement ? "Save refresh" :
+                        restart ? "Start saved run" : "Resume saved run", error);
                     if (replacement) {
                         if (active()) status.textContent = "Could not save the refresh. Your previous results are still available.";
                         return;
@@ -649,6 +706,7 @@
                     state = replacement;
                     saveStatus.hidden = true;
                     applyPage(firstPage);
+                    showErrorLog();
                     refresh();
                 }
                 if (!active()) return;
@@ -667,11 +725,7 @@
                         const result = await fetchPage(sourcePage, signal, state.forceFresh);
                         if (!active()) return;
                         const page = preparePage(result, sourcePage, state);
-                        if (!page) {
-                            failedPage = sourcePage;
-                            break;
-                        }
-                        await save("page", page);
+                        await save("page", page, `Amazon page ${sourcePage}`);
                         if (!active()) return;
                         applyPage(page);
                         previousPageFetched = true;
@@ -680,6 +734,7 @@
                     } catch (error) {
                         if (error.stale) throw error;
                         if (!active()) return;
+                        await reportError(state, "Load search page", error, `Amazon page ${sourcePage}`);
                         failedPage = sourcePage;
                         break;
                     }
@@ -687,6 +742,9 @@
                 if (!active()) return;
                 reachedEnd = state.lastPage && state.lastPage < to;
                 const records = [...state.records.values()];
+                const report = (stage, error, context) => {
+                    if (active()) return reportError(state, stage, error, context);
+                };
                 if (records.length) {
                     const pending = records.filter(record => !record.done);
                     progress.max = records.length;
@@ -694,28 +752,36 @@
                     status.textContent = `Loading ${keys.length ? "listing details" : "BSR and dates"} for ${number.format(records.length)} listings…`;
                     await Promise.race([api.runQueue(pending.map(record => async () => {
                         if (!active()) return;
-                        const data = await loadListing(record, keys, signal, state.forceFresh);
-                        if (!active()) return;
-                        await save("listing", { asin: record.asin, data });
-                        if (!active()) return;
-                        record.data = data;
-                        record.done = true;
-                        progress.value += 1;
-                        if (openRecord === record) showDetails(record);
-                        scheduleRefresh();
+                        const context = `ASIN ${record.asin} · Amazon page ${record.sourcePage}`;
+                        try {
+                            const data = await loadListing(record, keys, signal, state.forceFresh,
+                                (stage, error) => report(stage, error, context));
+                            if (!active()) return;
+                            await save("listing", { asin: record.asin, data }, context);
+                            if (!active()) return;
+                            record.data = data;
+                            record.done = true;
+                            progress.value += 1;
+                            if (openRecord === record) showDetails(record);
+                            scheduleRefresh();
+                        } catch (error) {
+                            if (error.stale) throw error;
+                            failedListing = true;
+                            await report("Process listing", error, context);
+                        }
                     }), 3), aborted]);
                     if (!active()) return;
                     if (keys.length) {
                         const products = records.filter(record => record.data).map(record => record.data);
                         async function applyMetrics(type, data) {
-                            await save("metrics", { type, data });
+                            await save("metrics", { type, data }, type);
                             if (!active()) return;
                             Object.assign(state[type], data);
                             updateMetrics();
                         }
                         status.textContent = "Finishing selected research details…";
                         await Promise.race([api.renderExtras({
-                            products, researchSettings: settings, marketplace, searchTerm, page, summary, active,
+                            products, researchSettings: settings, marketplace, searchTerm, page, summary, active, reportError: report,
                             loadedPages: state.nextPage - from,
                             rangeMetrics: {
                                 saveHistory: data => applyMetrics("history", data),
@@ -727,14 +793,21 @@
                 }
                 if (!active()) return;
                 const loaded = state.nextPage - from;
-                state.finished = !failedPage;
+                state.finished = !failedPage && !failedListing;
                 if (state.finished) state.finishedAt = await save("finish", { summary: state.savedSummary }) || Date.now();
                 if (!active()) return;
                 if (failedPage) status.textContent = `Amazon page ${failedPage} could not be loaded. ${loaded} of ${to - from + 1} pages loaded. Click Start to retry.`;
+                else if (failedListing) status.textContent = "Some listings could not be processed. Click Start to retry.";
                 else if (reachedEnd) status.textContent = `Amazon results ended on page ${state.lastPage}. ${loaded} ${loaded === 1 ? "page" : "pages"} loaded.`;
                 else status.textContent = `${loaded} ${loaded === 1 ? "page" : "pages"} loaded.`;
             } catch (error) {
-                if (!error.stale) throw error;
+                if (!active()) return;
+                if (!error.stale) {
+                    await reportError(state, "Finish page range scan", error);
+                    if (active()) status.textContent = "Page range could not finish. Click Start to continue.";
+                    return;
+                }
+                reportError(state, "Save page range scan", error, undefined, false);
                 changedInAnotherTab = true;
                 controller.abort();
                 status.textContent = "The saved range changed in another tab. Reload this search to open it again.";
@@ -762,6 +835,7 @@
                     if (!isActiveSearch()) return;
                     state = recovered;
                     applyExclusions(saved.exclusionText || "");
+                    showErrorLog();
                     refresh();
                     await restoreSummary(recovered, isActiveSearch);
                     return { id: saved.id, from: saved.from, to: saved.to, keys: saved.keys, finished: saved.finished,
@@ -784,6 +858,7 @@
                 state = undefined;
                 applyExclusions("");
                 resetView();
+                errorLog.reset();
                 root.hidden = true;
                 saveStatus.hidden = true;
             },

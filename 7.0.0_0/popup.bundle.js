@@ -96,6 +96,51 @@
         }
     }
 
+    function renderErrorLog(run) {
+        const log = globalThis.productorErrorLog.create();
+        const count = run.errorCount ?? 0;
+        const retry = makeButton("Retry loading error log", "secondary");
+        retry.hidden = true;
+        log.element.append(retry);
+        log.reset([], { count });
+        let loading = false;
+        let loaded = false;
+
+        async function load() {
+            if (loading || loaded) return;
+            loading = true;
+            retry.hidden = true;
+            log.reset([], { count, status: "Loading error log…" });
+            try {
+                const response = await chrome.runtime.sendMessage({
+                    cmd: "productorRangeCheckpoint",
+                    operation: "reportErrors",
+                    id: run.id,
+                    key: run.key,
+                });
+                if (!Array.isArray(response?.result)) throw new Error(response?.error || "Couldn’t load this error log.");
+                log.reset(response.result, {
+                    historyUnavailable: response.result.length === 0 && run.errorCount == null,
+                });
+                loaded = true;
+            } catch (error) {
+                log.reset([], { count, status: error?.message || "Couldn’t load this error log." });
+                retry.hidden = false;
+            } finally {
+                loading = false;
+            }
+        }
+
+        retry.addEventListener("click", () => {
+            log.element.querySelector("summary").focus();
+            void load();
+        });
+        log.element.addEventListener("toggle", () => {
+            if (log.element.open) void load();
+        });
+        return log.element;
+    }
+
     function renderRun(run) {
         const url = new URL(run.key);
         const term = url.searchParams.get("k") || url.searchParams.get("field-keywords") ||
@@ -144,7 +189,7 @@
             remove.focus();
         });
         confirm.addEventListener("click", () => void actOnRun(run, "delete"));
-        item.append(information, actions, confirmation);
+        item.append(information, actions, renderErrorLog(run), confirmation);
         return item;
     }
 

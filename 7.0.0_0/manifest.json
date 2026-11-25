@@ -11,7 +11,7 @@
    "content_scripts": [ {
       "all_frames": true,
       "css": [ "content-research.css", "research-range.css" ],
-      "js": [ "research-range.js", "research-search.js", "content-research.bundle.js" ],
+      "js": [ "research-error-log.js", "research-range.js", "research-search.js", "content-research.bundle.js" ],
       "exclude_matches": [ "https://*/ap/*" ],
       "matches": [ "https://www.amazon.de/*", "https://www.amazon.com/*", "https://www.amazon.co.uk/*", "https://www.amazon.fr/*", "https://www.amazon.com.au/*", "https://www.amazon.com.br/*", "https://www.amazon.ca/*", "https://www.amazon.cn/*", "https://www.amazon.in/*", "https://www.amazon.it/*", "https://www.amazon.co.jp/*", "https://www.amazon.com.mx/*", "https://www.amazon.nl/*", "https://www.amazon.es/*", "https://smile.amazon.de/*", "https://smile.amazon.com/*", "https://smile.amazon.co.uk/*", "https://smile.amazon.fr/*", "https://smile.amazon.com.au/*", "https://smile.amazon.com.br/*", "https://smile.amazon.ca/*", "https://smile.amazon.cn/*", "https://smile.amazon.in/*", "https://smile.amazon.it/*", "https://smile.amazon.co.jp/*", "https://smile.amazon.com.mx/*", "https://smile.amazon.nl/*", "https://smile.amazon.es/*" ],
       "run_at": "document_start"

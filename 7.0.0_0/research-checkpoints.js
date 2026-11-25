@@ -20,11 +20,15 @@
     function database() {
         if (!connection) {
             connection = new Promise((resolve, reject) => {
-                const request = indexedDB.open("productor-page-range", 1);
-                request.onupgradeneeded = () => {
-                    request.result.createObjectStore("runs", { keyPath: "key" });
-                    request.result.createObjectStore("pages", { keyPath: ["key", "number"] });
-                    request.result.createObjectStore("listings", { keyPath: ["key", "asin"] });
+                const request = indexedDB.open("productor-page-range", 2);
+                request.onupgradeneeded = ({ oldVersion }) => {
+                    const db = request.result;
+                    if (oldVersion === 0) {
+                        db.createObjectStore("runs", { keyPath: "key" });
+                        db.createObjectStore("pages", { keyPath: ["key", "number"] });
+                        db.createObjectStore("listings", { keyPath: ["key", "asin"] });
+                    }
+                    db.createObjectStore("errors", { keyPath: ["key", "at", "entryId"] });
                 };
                 request.onsuccess = () => resolve(request.result);
                 request.onerror = () => reject(request.error);
@@ -63,17 +67,18 @@
     }
 
     async function handlePopup({ operation, key, id }) {
-        if (operation === "delete") {
+        if (operation === "delete" || operation === "reportErrors") {
             if (typeof key !== "string" || typeof id !== "string" || searchKey(key) !== key) return { error: "Invalid saved run." };
-            const result = await handle(key, { operation: "clear", id });
-            return result.stale ? { error: "This saved run changed. Reopen the popup to refresh the list." } : { result: true };
+            const response = await handle(key, { operation: operation === "delete" ? "clear" : operation, id });
+            if (response.stale) return { error: "This saved run changed. Reopen the popup to refresh the list." };
+            return operation === "delete" ? { result: true } : response;
         }
         const db = await database();
         const runs = db.transaction("runs").objectStore("runs");
         if (operation === "list") {
             const saved = await resultOf(runs.getAll());
-            return { result: saved.map(({ id, key, from, to, nextPage, lastPage, finished, startedAt, finishedAt, updatedAt }) => ({
-                id, key, from, to, nextPage, lastPage, finished, startedAt, finishedAt, updatedAt, pagesSaved: nextPage - from,
+            return { result: saved.map(({ id, key, from, to, nextPage, lastPage, finished, startedAt, finishedAt, updatedAt, errorCount }) => ({
+                id, key, from, to, nextPage, lastPage, finished, startedAt, finishedAt, updatedAt, errorCount, pagesSaved: nextPage - from,
             })).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)) };
         }
 
@@ -111,8 +116,8 @@
     async function handle(key, message) {
         const db = await database();
         const { operation, id, lease } = message;
-        const readOnly = ["read", "pages", "listings"].includes(operation);
-        const transaction = db.transaction(["runs", "pages", "listings"], readOnly ? "readonly" : "readwrite",
+        const readOnly = ["read", "pages", "listings", "reportErrors"].includes(operation);
+        const transaction = db.transaction(["runs", "pages", "listings", "errors"], readOnly ? "readonly" : "readwrite",
             readOnly ? {} : { durability: "strict" });
         const committed = new Promise((resolve, reject) => {
             transaction.oncomplete = resolve;
@@ -123,6 +128,7 @@
         const runs = transaction.objectStore("runs");
         const pages = transaction.objectStore("pages");
         const listings = transaction.objectStore("listings");
+        const errors = transaction.objectStore("errors");
         const rows = IDBKeyRange.bound([key], [key, []]);
         const run = await resultOf(runs.get(key));
         let result;
@@ -132,10 +138,11 @@
         } else if (operation === "start" && (run?.id ?? null) === (message.expectedId ?? null)) {
             pages.delete(rows);
             listings.delete(rows);
+            errors.delete(rows);
             const { from, to, keys, forceFresh, exclusionText = "", randomCooldowns } = message.plan;
             const startedAt = Date.now();
             result = { key, id, lease, from, to, keys, forceFresh, exclusionText, randomCooldowns: randomCooldowns === true,
-                nextPage: from, finished: false, startedAt, updatedAt: startedAt };
+                nextPage: from, finished: false, startedAt, updatedAt: startedAt, errorCount: 0 };
             if (message.firstPage?.number === from) savePage(pages, result, message.firstPage);
             runs.put(result);
         } else if (run?.id !== id || !run) {
@@ -143,7 +150,12 @@
         } else if (operation === "clear") {
             pages.delete(rows);
             listings.delete(rows);
+            errors.delete(rows);
             runs.delete(key);
+        } else if (operation === "reportErrors") {
+            result = (await resultOf(errors.getAll(rows))).map(({ at, stage, context, message, stack }) => ({
+                at, stage, context, message, stack,
+            }));
         } else if (operation === "exclusions" && typeof message.text === "string") {
             run.exclusionText = message.text;
             runs.put(run);
@@ -163,6 +175,14 @@
             result = await resultOf(listings.getAll(range, 250));
         } else if (run.lease !== lease) {
             return { stale: true };
+        } else if (operation === "recordError") {
+            const { at, stage, context, message: description, stack } = message.entry || {};
+            if (!Number.isFinite(at) || typeof stage !== "string" || typeof description !== "string") return { stale: true };
+            errors.add({ key, at, entryId: crypto.randomUUID(), stage: stage.slice(0, 100),
+                context: typeof context === "string" ? context.slice(0, 300) : undefined,
+                message: description.slice(0, 2000), stack: typeof stack === "string" ? stack.slice(0, 8000) : undefined });
+            run.errorCount = (run.errorCount || 0) + 1;
+            runs.put(run);
         } else if (operation === "page" && run.nextPage === message.number) {
             savePage(pages, run, message);
             runs.put(run);
@@ -189,12 +209,13 @@
     chrome.runtime.onMessage.addListener((message, sender, reply) => {
         if (message?.cmd !== command) return false;
         const { operation } = message;
-        if (["list", "open", "delete"].includes(operation)) {
+        if (["list", "open", "delete"].includes(operation) || (operation === "reportErrors" && sender.url === popupUrl)) {
             if (sender.id !== chrome.runtime.id || sender.url !== popupUrl) return false;
             const errors = {
                 list: "Saved progress could not be loaded. Try reopening the popup.",
                 open: "This Amazon search could not be opened. Try again.",
                 delete: "This saved run could not be deleted. Try again.",
+                reportErrors: "The error log could not be loaded. Try again.",
             };
             handlePopup(message).then(reply, () => reply({ error: errors[operation] }));
             return true;
@@ -203,7 +224,8 @@
         const key = searchKey(sender.url);
         if (!key) return false;
         const request = operation === "consumeResume" ? consumeResume(sender.tab?.id, key, message.id) : handle(key, message);
-        request.then(reply, () => reply({ unavailable: true }));
+        request.then(reply, error => reply({ unavailable: true,
+            error: { message: error?.message || String(error), stack: error?.stack } }));
         return true;
     });
 

@@ -92,15 +92,16 @@
 
     function requestProduct(cmd, data) {
         return new Promise(resolve => {
-            const timeout = setTimeout(() => resolve(null), 120_000);
+            const timeout = setTimeout(() => resolve({ error: "Extension listing request timed out after 120 seconds" }), 120_000);
             try {
-                chrome.runtime.sendMessage({ cmd, data }, result => {
+                chrome.runtime.sendMessage({ cmd, data, reportErrors: true }, response => {
                     clearTimeout(timeout);
-                    resolve(chrome.runtime.lastError ? null : result);
+                    const error = chrome.runtime.lastError;
+                    resolve(error ? { error: error.message } : response || {});
                 });
-            } catch {
+            } catch (error) {
                 clearTimeout(timeout);
-                resolve(null);
+                resolve({ error });
             }
         });
     }
@@ -135,6 +136,9 @@
     async function readRangePage(searchUrl, sourcePage, signal, forceFresh) {
         const template = makeElement("template");
         template.innerHTML = await fetchResultHtml(searchUrl, sourcePage, signal, forceFresh);
+        if (template.content.querySelector('#captchacharacters, form[action*="/errors/validateCaptcha"]')) {
+            throw new Error("Amazon returned a CAPTCHA challenge");
+        }
         const resultLists = [...template.content.querySelectorAll(".s-result-list")];
         const results = resultLists.find(list => list.querySelector(cardSelector)) || template.content;
         const records = [];
@@ -263,11 +267,14 @@
         status.setAttribute("role", "status");
         const toolbar = makeElement("div");
         const summary = makeElement("div", "", "mt-3");
+        const pageErrorLog = globalThis.productorErrorLog.create();
+        pageErrorLog.element.hidden = true;
         const entries = new Map();
         const listingLookups = new Map();
         const queuedListings = [];
         let pendingListings = 0;
         let busy = false;
+        let hasPageReport = false;
         let recovering = true;
         let scanTimer;
         let disposed = false;
@@ -277,22 +284,27 @@
             api, page, marketplace, searchTerm, isActiveSearch: active,
             fetchPage: (pageNumber, signal, forceFresh) => readRangePage(searchUrl, pageNumber, signal, forceFresh),
             onRefresh: plan => startResearch(plan, true),
-            async loadListing(record, keys, signal, forceFresh) {
+            async loadListing(record, keys, signal, forceFresh, reportError) {
                 const lookup = forceFresh ? undefined : listingLookups.get(record.asin);
                 let data;
                 if (keys.some(key => !localFields.has(key))) {
                     const url = new URL(record.url);
                     url.searchParams.set("psc", "1");
-                    data = await requestProduct("researchProduct", { asin: record.asin, url: url.href,
+                    const outcome = await requestProduct("researchProduct", { asin: record.asin, url: url.href,
                         isAdvertising: record.isAdvertising, fields: keys, forceFresh });
+                    data = outcome.result;
+                    if (outcome.error || !data?.asin) await reportError("Load listing details", outcome.error || "No listing details returned");
                 }
                 if (!data?.asin && active() && !signal.aborted) {
-                    if (forceFresh) data = await requestProduct("researchProductBasics", { asin: record.asin, forceFresh });
+                    let outcome;
+                    if (forceFresh) outcome = await requestProduct("researchProductBasics", { asin: record.asin, forceFresh });
                     else {
                         const waiting = lookup || getListingLookup(record.asin);
                         drainListings();
-                        data = await waiting.promise;
+                        outcome = await waiting.promise;
                     }
+                    data = outcome.result;
+                    if (outcome.error || !data) await reportError("Load listing rank and date", outcome.error || "No listing rank or date response returned");
                 }
                 const cached = lookup?.result;
                 return { ...data,
@@ -307,7 +319,7 @@
         start.disabled = true;
         actions.append(start, pageCount, rangeInputs, stopRange, clearSaved, progress, status);
         form.append(choices, actions);
-        root.append(form, toolbar, summary, rangeResults.element);
+        root.append(form, pageErrorLog.element, toolbar, summary, rangeResults.element);
         list.before(root);
         renderToolbar({});
 
@@ -324,10 +336,11 @@
             while (active() && pendingListings < 3 && queuedListings.length) {
                 const asin = queuedListings.shift();
                 pendingListings += 1;
-                requestProduct("researchProductBasics", { asin }).then(result => {
+                requestProduct("researchProductBasics", { asin }).then(outcome => {
+                    const { result } = outcome;
                     const lookup = listingLookups.get(asin);
-                    lookup.result = result;
-                    lookup.resolve(result);
+                    lookup.result = result ?? null;
+                    lookup.resolve(outcome);
                     if (active()) {
                         for (const entry of entries.values()) {
                             if (entry.asin === asin && entry.card.isConnected) showListingBasics(entry, result);
@@ -418,7 +431,7 @@
                 list.classList.remove("prdm-range-grid-hidden");
                 observer.disconnect();
                 clearTimeout(scanTimer);
-                for (const lookup of listingLookups.values()) lookup.resolve(null);
+                for (const lookup of listingLookups.values()) lookup.resolve({});
                 queuedListings.length = 0;
                 api.unmount(toolbar);
                 api.unmount(summary);
@@ -445,6 +458,7 @@
             rangeInputs.hidden = !rangeMode;
             rangeFrom.disabled = rangeTo.disabled = cooldownInput.disabled = !rangeMode || blocked;
             const rangeVisible = rangeResults.setVisible(rangeMode, blocked);
+            pageErrorLog.element.hidden = rangeMode || !hasPageReport;
             for (const section of [list, toolbar, summary]) section.classList.toggle("prdm-range-grid-hidden", rangeVisible);
             const extraCount = extraChoices.querySelectorAll("input:checked").length;
             moreLabel.textContent = extraCount ? `More research options (${extraCount} selected)` : "More research options";
@@ -488,17 +502,18 @@
             const rangeMode = pageCount.value === "range";
             const keys = saved?.keys ?? [...choices.querySelectorAll("input:checked")].map(input => input.name);
             const selected = Object.fromEntries(keys.map(key => [key, true]));
+            const reportError = (stage, error, context) => {
+                if (active()) pageErrorLog.append(globalThis.productorErrorLog.entry(stage, error, context));
+            };
+            if (!rangeMode) {
+                pageErrorLog.reset();
+                hasPageReport = true;
+            }
             busy = true;
             updateStart();
             progress.hidden = false;
             progress.removeAttribute("value");
             status.textContent = keys.length ? "Loading selected research details…" : "Loading Amazon result pages…";
-
-            if (!rangeMode) {
-                api.unmount(summary);
-                api.unmount(toolbar);
-                renderToolbar({});
-            }
 
             let missing = 0;
             try {
@@ -513,6 +528,9 @@
                     return;
                 }
 
+                api.unmount(summary);
+                api.unmount(toolbar);
+                renderToolbar({});
                 scanCards();
 
                 const researchSettings = { ...selected, MIv2Token: settings.MIv2Token || "", SearchPage: true };
@@ -530,12 +548,18 @@
                 await api.runQueue([...byAsin].map(([asin, matchingEntries]) => async () => {
                     if (!active()) return;
                     let data;
+                    const context = `ASIN ${asin} · Amazon page ${firstPage}`;
                     if (needsListing) {
-                        const listing = await requestProduct("researchProduct", { asin, isAdvertising: matchingEntries[0].isAdvertising,
+                        const { result: listing, error } = await requestProduct("researchProduct", { asin, isAdvertising: matchingEntries[0].isAdvertising,
                             url: new URL(`/dp/${asin}/?psc=1`, searchUrl).href, fields: keys });
+                        if (error || !listing?.asin) reportError("Load listing details", error || "No listing details returned", context);
                         if (listing?.asin) data = listing;
+                    } else if (needsRank) {
+                        const { result, error } = await listingLookups.get(asin).promise;
+                        if (error || !result) reportError("Load listing rank and date", error || "No listing rank or date response returned", context);
+                        data = { asin, rank: result?.rank || 0 };
                     } else {
-                        data = { asin, rank: needsRank ? (await listingLookups.get(asin).promise)?.rank || 0 : matchingEntries[0].rank || 0 };
+                        data = { asin, rank: matchingEntries[0].rank || 0 };
                     }
                     if (!active()) return;
                     if (data) products.push({ ...data, asin, rank: data.rank || matchingEntries[0].rank || 0 });
@@ -544,10 +568,11 @@
                     progress.value += 1;
                 }), 3);
                 if (!active()) return;
-                await api.renderExtras({ products, researchSettings, marketplace, searchTerm, page, loadedPages: 1, summary, active });
+                await api.renderExtras({ products, researchSettings, marketplace, searchTerm, page, loadedPages: 1, summary, active, reportError });
                 if (active()) renderToolbar(researchSettings);
             } catch (error) {
                 console.error("[Productor] Could not finish search research", error);
+                if (!rangeMode) reportError("Finish current page research", error, `Amazon page ${firstPage}`);
                 if (active()) status.textContent = rangeMode ? "Page range could not finish. Click Start to continue." :
                     "Some details could not be loaded. Click Start to retry.";
                 return;

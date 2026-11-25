@@ -142,7 +142,7 @@
 }
 
 .prdm-page-range-viewport {
-    max-height: min(63vh, 520px);
+    max-height: min(90vh, 960px);
     overflow-y: auto;
     scrollbar-width: thin;
     scrollbar-color: #829d9b #f5f8f8;
@@ -263,4 +263,53 @@
 .prdm-page-range :where(a, button, .prdm-page-range-viewport):focus-visible {
     outline: 2px solid #087b74;
     outline-offset: 2px;
+}
+
+.productor-error-log[hidden] {
+    display: none !important;
+}
+
+.productor-error-log {
+    margin: 8px 14px;
+    padding: 7px 9px;
+    color: inherit;
+    border: 1px solid #a5bdbb;
+    border-radius: 4px;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+
+.productor-error-log summary {
+    display: list-item;
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.productor-error-log-status,
+.productor-error-log-entries {
+    margin: 6px 0 0;
+}
+
+.productor-error-log-entries {
+    max-height: 280px;
+    padding-inline-start: 24px;
+    overflow-y: auto;
+}
+
+.productor-error-log-entry + .productor-error-log-entry {
+    margin-top: 8px;
+}
+
+.productor-error-log-entry p {
+    margin: 0;
+}
+
+.productor-error-log-meta,
+.productor-error-log-stack {
+    font-size: 12px;
+}
+
+.productor-error-log-stack pre {
+    margin: 4px 0 0;
+    white-space: pre-wrap;
 }
