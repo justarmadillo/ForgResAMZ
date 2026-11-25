@@ -223,7 +223,7 @@
             key !== "ResearchCategoryBsrLast90Days" || settings.MIv2Token));
         extraChoices.classList.add("mt-2");
         moreOptions.append(moreLabel, extraChoices);
-        choices.append(makeElement("legend", "Productor keyword tools", "mb-2 text-base font-semibold"), keywordChoices, moreOptions);
+        choices.append(makeElement("legend", "Forger keyword tools", "mb-2 text-base font-semibold"), keywordChoices, moreOptions);
 
         const actions = makeElement("div", "", "mt-3 flex flex-wrap items-center gap-2");
         const start = makeElement("button", "Start", "btn btn-primary btn-sm");
@@ -258,7 +258,7 @@
         clearSaved.type = "button";
         clearSaved.hidden = true;
         const progress = makeElement("progress");
-        progress.setAttribute("aria-label", "Productor research progress");
+        progress.setAttribute("aria-label", "Forger research progress");
         progress.hidden = true;
         const status = makeElement("span", "", "text-sm");
         status.setAttribute("role", "status");
@@ -624,7 +624,7 @@
                     await pageAttempt;
                 }
             } catch (error) {
-                console.error("[Productor] Could not finish search research", error);
+                console.error("[Forger] Could not finish search research", error);
                 if (!active()) return;
                 if (rangeMode) {
                     const next = rangeResults.canResume(rangeFrom.valueAsNumber, rangeTo.valueAsNumber, keys) ? "Resume" : "Start";

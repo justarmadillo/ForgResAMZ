@@ -454,7 +454,7 @@
             const download = element("a");
             const term = searchTerm.replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "").slice(0, 60);
             download.href = url;
-            download.download = `productor${term ? `-${term}` : ""}-pages-${state.from}-${state.to}.csv`;
+            download.download = `forger${term ? `-${term}` : ""}-pages-${state.from}-${state.to}.csv`;
             document.body.append(download);
             download.click();
             download.remove();
