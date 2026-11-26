@@ -326,6 +326,10 @@
             return input;
         });
         rangeFrom.value = String(firstPage);
+        const extendRun = makeElement("button", "Extend run", "btn btn-sm");
+        extendRun.type = "button";
+        extendRun.hidden = true;
+        rangeInputs.append(extendRun);
         const cooldownLabel = makeElement("label", "", "text-sm");
         const cooldownInput = makeElement("input");
         cooldownInput.type = "checkbox";
@@ -355,6 +359,8 @@
         let busy = false;
         let pauseResearch;
         let pausing = false;
+        let rangeAttempt;
+        let extensionFeedback = "";
         let pageRun;
         let recovering = true;
         let scanTimer;
@@ -363,6 +369,7 @@
         const renderToolbar = settings => api.renderToolbar(toolbar, searchTerm, settings, sortByPastMonth);
         const rangeResults = globalThis.productorPageRange.create({
             api, page, marketplace, searchTerm, isActiveSearch: active, onProgress: researchProgress.report,
+            onActiveTargetChange: updateStart,
             fetchPage: (pageNumber, signal, forceFresh) => readRangePage(searchUrl, pageNumber, signal, forceFresh),
             onRefresh: plan => startResearch(plan, true),
             async loadListing(record, keys, signal, forceFresh, reportError) {
@@ -545,19 +552,30 @@
                 pageRun?.signature === JSON.stringify(keys) && !pageRun.finished;
             const blocked = busy || recovering;
             const staleRange = rangeMode && rangeResults.isStale();
+            const activeTarget = rangeMode && rangeAttempt && !pausing && !staleRange ? rangeResults.activeTarget() : undefined;
+            const canAdjustTarget = activeTarget !== undefined;
+            const savingTarget = Boolean(rangeAttempt?.targetUpdate);
+            extendRun.hidden = !canAdjustTarget;
+            extendRun.disabled = !canAdjustTarget || savingTarget || !Number.isSafeInteger(to) || to <= activeTarget;
             const idleLabel = canResume ? "Resume" : extension ? "Extend run" : "Start";
             const canStart = rangeMode ? validRange && !extension?.lastPage : keys.length > 0;
             start.textContent = pauseResearch ? (pausing ? "Pausing…" : "Pause") : idleLabel;
-            start.disabled = pauseResearch ? pausing : blocked || staleRange || !canStart;
+            start.disabled = pauseResearch ? pausing || savingTarget : blocked || staleRange || !canStart;
+            start.formNoValidate = Boolean(pauseResearch);
             pageCount.disabled = choices.disabled = blocked;
             clearSaved.hidden = !rangeMode || !rangeResults.hasSavedProgress();
             clearSaved.disabled = blocked || staleRange;
             const invalidOrder = rangeMode && from >= 1 && to >= 1 && to < from;
-            rangeError.hidden = !invalidOrder && !extension?.lastPage;
-            rangeError.textContent = invalidOrder ? "To page must be at or after From page." :
-                extension?.lastPage ? `Amazon results end on page ${extension.lastPage}.` : "";
+            let feedback = extensionFeedback;
+            if (savingTarget) feedback = "Saving the new end page…";
+            else if (invalidOrder) feedback = "To page must be at or after From page.";
+            else if (extension?.lastPage) feedback = `Amazon results end on page ${extension.lastPage}.`;
+            else if (canAdjustTarget && Number.isSafeInteger(to) && to < activeTarget) feedback = `Enter a page after ${activeTarget}.`;
+            rangeError.hidden = !feedback;
+            if (rangeError.textContent !== feedback) rangeError.textContent = feedback;
             rangeInputs.hidden = !rangeMode;
-            rangeFrom.disabled = rangeTo.disabled = cooldownInput.disabled = !rangeMode || blocked;
+            rangeFrom.disabled = cooldownInput.disabled = !rangeMode || blocked;
+            rangeTo.disabled = !rangeMode || (blocked && (!canAdjustTarget || savingTarget));
             const rangeVisible = rangeResults.setVisible(rangeMode, blocked || staleRange);
             pageErrorLog.element.hidden = rangeMode || !pageRun;
             for (const section of [list, toolbar, summary]) section.classList.toggle("prdm-range-grid-hidden", rangeVisible);
@@ -566,6 +584,11 @@
         }
 
         function updatePlan(event) {
+            extensionFeedback = "";
+            if (rangeAttempt && event.target === rangeTo) {
+                updateStart();
+                return;
+            }
             const previous = start.textContent;
             if (event.target !== cooldownInput) researchProgress.reset();
             updateStart();
@@ -578,6 +601,29 @@
             updatePlan(event);
             if (event.target === pageCount) scanCards();
         });
+        extendRun.addEventListener("click", async () => {
+            const attempt = rangeAttempt;
+            if (!active() || !attempt || extendRun.disabled) return;
+            const to = rangeTo.valueAsNumber;
+            extensionFeedback = "";
+            attempt.targetUpdate = (async () => {
+                try {
+                    attempt.to = await rangeResults.extendActive(to);
+                    extensionFeedback = `Run extended through page ${attempt.to}.`;
+                } catch (error) {
+                    extensionFeedback = error?.message || "Could not extend the run. Try again.";
+                }
+            })();
+            updateStart();
+            await attempt.targetUpdate;
+            attempt.targetUpdate = undefined;
+            if (active()) updateStart();
+        });
+        rangeTo.addEventListener("keydown", event => {
+            if (event.key !== "Enter" || !rangeAttempt) return;
+            event.preventDefault();
+            if (!extendRun.disabled) extendRun.click();
+        });
         clearSaved.addEventListener("click", async () => {
             if (busy || !active()) return;
             busy = true;
@@ -586,6 +632,7 @@
                 await rangeResults.clearSavedProgress();
                 if (active()) {
                     researchProgress.reset();
+                    extensionFeedback = "";
                     status.textContent = "Saved progress cleared.";
                 }
             } catch (error) {
@@ -701,6 +748,9 @@
             if (busy || recovering || !active() || (!refreshExisting && start.disabled)) return;
             if (refreshExisting) applySavedPlan(saved);
             const rangeMode = pageCount.value === "range";
+            const attempt = rangeMode ? { to: rangeTo.valueAsNumber } : undefined;
+            rangeAttempt = attempt;
+            extensionFeedback = "";
             const keys = saved?.keys ?? selectedKeys();
             const researchSettings = { ...Object.fromEntries(keys.map(key => [key, true])), MIv2Token: settings.MIv2Token || "", SearchPage: true };
             const controller = rangeMode ? undefined : new AbortController();
@@ -713,7 +763,7 @@
             try {
                 if (rangeMode) {
                     scanCards();
-                    const rangeRun = rangeResults.run({ from: rangeFrom.valueAsNumber, to: rangeTo.valueAsNumber,
+                    const rangeRun = rangeResults.run({ from: rangeFrom.valueAsNumber, to: attempt.to,
                         settings: { ...researchSettings, rangeFrom: rangeFrom.valueAsNumber },
                         keys, status, refreshExisting, randomCooldowns: cooldownInput.checked });
                     updateStart();
@@ -727,7 +777,7 @@
                 console.error("[Forger] Could not finish search research", error);
                 if (!active()) return;
                 if (rangeMode) {
-                    const next = rangeResults.canResume(rangeFrom.valueAsNumber, rangeTo.valueAsNumber, keys) ? "Resume" : "Start";
+                    const next = rangeResults.canResume(rangeFrom.valueAsNumber, attempt.to, keys) ? "Resume" : "Start";
                     status.textContent = `Page range could not finish. Click ${next} to retry.`;
                 } else if (!controller.signal.aborted) {
                     pageErrorLog.append(globalThis.productorErrorLog.entry("Finish current page research", error, `Amazon page ${firstPage}`));
@@ -735,7 +785,10 @@
                     status.textContent = "Some details could not be loaded. Click Resume to retry.";
                 }
             } finally {
+                if (attempt?.targetUpdate) await attempt.targetUpdate;
                 if (active()) {
+                    if (attempt) rangeTo.value = String(attempt.to);
+                    rangeAttempt = undefined;
                     if (!rangeMode && pausing) status.textContent = "Current page research paused. Click Resume to continue.";
                     busy = false;
                     pauseResearch = undefined;
@@ -749,7 +802,7 @@
         form.addEventListener("submit", event => {
             event.preventDefault();
             if (pauseResearch) {
-                if (pausing) return;
+                if (pausing || rangeAttempt?.targetUpdate) return;
                 pausing = true;
                 status.textContent = "Pausing research…";
                 updateStart();

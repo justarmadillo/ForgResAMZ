@@ -199,6 +199,17 @@
             result = await resultOf(listings.getAll(range, 250));
         } else if (run.lease !== lease) {
             return { stale: true };
+        } else if (operation === "extendActive") {
+            const { previousTo, to } = message;
+            if (run.lastPage) return { result: { error: "lastPage", to: run.to, lastPage: run.lastPage } };
+            if (run.finished) return { result: { error: "finished", to: run.to } };
+            if (run.to !== previousTo || !Number.isSafeInteger(previousTo) || !Number.isSafeInteger(to) || to <= previousTo) {
+                return { result: { error: "invalidTarget", to: run.to } };
+            }
+            run.to = to;
+            run.updatedAt = Date.now();
+            runs.put(run);
+            result = run;
         } else if (operation === "recordError") {
             const { at, entryId, stage, context, message: description, stack } = message.entry || {};
             if (!Number.isFinite(at) || typeof stage !== "string" || typeof description !== "string") return { stale: true };
@@ -219,6 +230,7 @@
                 if (listing) listings.put({ ...listing, [message.type]: data });
             }));
         } else if (operation === "finish") {
+            if (targetChanged) return { stale: true };
             run.finished = true;
             run.summary = message.summary;
             run.finishedAt = run.updatedAt = Date.now();

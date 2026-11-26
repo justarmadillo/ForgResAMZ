@@ -104,7 +104,8 @@
         });
     }
 
-    function create({ api, fetchPage, loadListing, onRefresh, onProgress = () => {}, isActiveSearch, page, marketplace, searchTerm }) {
+    function create({ api, fetchPage, loadListing, onRefresh, onProgress = () => {}, onActiveTargetChange = () => {},
+        isActiveSearch, page, marketplace, searchTerm }) {
         const root = element("section", "prdm-page-range");
         root.hidden = true;
         const heading = element("h2", "prdm-page-range-title", "Page range results");
@@ -255,6 +256,9 @@
         let savedId;
         let savedTo;
         let running;
+        let allowActiveExtension = false;
+        let targetWrite;
+        let repaintPageProgress;
         let pendingRefresh;
         let staleRange = false;
         let refreshTimer;
@@ -671,6 +675,49 @@
                 finished: false, finishedAt: undefined });
         }
 
+        function activeTarget() {
+            if (allowActiveExtension && running && !running.signal.aborted && !state.lastPage && isActiveSearch()) return state.to;
+        }
+
+        async function extendActive(to) {
+            const previousTo = activeTarget();
+            if (previousTo === undefined) throw new Error("The run is no longer accepting more pages.");
+            if (!Number.isSafeInteger(to) || to <= previousTo) throw new Error(`Enter a page after ${previousTo}.`);
+            if (targetWrite) throw new Error("Wait for the current target to be saved.");
+            const target = state;
+            const controller = running;
+            const writing = Promise.resolve().then(async () => {
+                if (target.id && target.lease) {
+                    let saved;
+                    try {
+                        saved = await checkpoint("extendActive", { id: target.id, lease: target.lease, previousTo, to });
+                    } catch (error) {
+                        throw new Error(error.stale ? "The saved range changed in another tab. Reload this search." :
+                            "Could not save the new target. Try again.");
+                    }
+                    if (saved?.error === "lastPage") throw new Error(`Amazon results end on page ${saved.lastPage}.`);
+                    if (saved?.error === "finished") throw new Error("The run finished. Increase To page to extend it again.");
+                    if (saved?.to !== to || saved.error) throw new Error("The run could not be extended. Check the current target and try again.");
+                    savedTo = saved.to;
+                    target.updatedAt = saved.updatedAt;
+                }
+                target.to = to;
+                target.signature = rangeSignature(target.from, to, target.keys);
+                if (running === controller && isActiveSearch()) {
+                    repaintPageProgress?.();
+                    refresh();
+                    onActiveTargetChange();
+                }
+                return to;
+            });
+            targetWrite = writing;
+            try {
+                return await writing;
+            } finally {
+                targetWrite = undefined;
+            }
+        }
+
         function preparePage(result, number, target) {
             const fingerprint = result.records.map(record => record.asin).join(",");
             if (result.selectedPage && result.selectedPage !== number) throw new Error(`Amazon returned page ${result.selectedPage}`);
@@ -691,7 +738,10 @@
             state.pageFingerprints.add(fingerprint);
             for (const record of records) state.records.set(record.asin, record);
             state.nextPage += 1;
-            if (last) state.lastPage = number;
+            if (last) {
+                state.lastPage = number;
+                onActiveTargetChange();
+            }
         }
 
         for (const [key, label, initialDirection] of sorts) {
@@ -740,15 +790,121 @@
             let pageProgressTarget;
             function showPageProgress(target, detail) {
                 pageProgressTarget = target;
-                reportPageProgress(target, detail);
+                repaintPageProgress = () => reportPageProgress(target, detail?.());
+                repaintPageProgress();
             }
-            let failedListing = false;
+            const hasMorePages = () => state.nextPage <= state.to && !state.lastPage;
+            const waitForTargetWrite = () => targetWrite?.catch(() => {});
+            const report = (stage, error, context) => {
+                if (active()) return reportError(state, stage, error, context);
+            };
+
+            let previousPageFetched = false;
+            async function collectPages() {
+                while (active() && hasMorePages()) {
+                    const sourcePage = state.nextPage;
+                    const pageLabel = () => `Amazon page ${number.format(sourcePage)} of ${number.format(state.to)}`;
+                    if (randomCooldowns && previousPageFetched) {
+                        await waitForPageCooldown(signal, seconds => {
+                            if (active()) showPageProgress(state, () => `Next request in ${seconds} s · ${pageLabel()}`);
+                        });
+                        if (!active()) return false;
+                    }
+                    showPageProgress(state, () => `Loading ${pageLabel()}`);
+                    try {
+                        const result = await fetchPage(sourcePage, signal, state.forceFresh);
+                        if (!active()) return false;
+                        const page = preparePage(result, sourcePage, state);
+                        await save("page", page, `Amazon page ${sourcePage}`);
+                        if (!active()) return false;
+                        applyPage(page);
+                        previousPageFetched = true;
+                        scheduleRefresh();
+                    } catch (error) {
+                        if (error.stale) throw error;
+                        if (!active()) return false;
+                        await reportError(state, "Load search page", error, `Amazon page ${sourcePage}`);
+                        if (active()) status.textContent = `Amazon page ${sourcePage} could not be loaded. Click Resume to retry.`;
+                        return false;
+                    }
+                }
+                return active();
+            }
+
+            async function collectListings(records) {
+                if (!records.length) return true;
+                const pending = records.filter(record => !record.done);
+                let listingsProcessed = records.length - pending.length;
+                const detail = loadedPagesText(state);
+                let failedListing = false;
+                function showListingProgress() {
+                    onProgress({ phase: "listings", completed: listingsProcessed, total: records.length, detail });
+                }
+                showListingProgress();
+                await Promise.race([api.runQueue(pending.map(record => async () => {
+                    if (!active() || failedListing) return;
+                    const context = `ASIN ${record.asin} · Amazon page ${record.sourcePage}`;
+                    try {
+                        const data = await loadListing(record, keys, signal, state.forceFresh,
+                            (stage, error) => report(stage, error, context));
+                        if (!active()) return;
+                        await save("listing", { asin: record.asin, data }, context);
+                        if (!active()) return;
+                        record.data = data;
+                        record.done = true;
+                        listingsProcessed += 1;
+                        showListingProgress();
+                        if (openRecord === record) showDetails(record);
+                        scheduleRefresh();
+                    } catch (error) {
+                        if (error?.stale) throw error;
+                        failedListing = true;
+                        if (!error?.reported) await report("Process listing", error, context);
+                    }
+                }), 3), aborted]);
+                if (active() && failedListing) status.textContent = "Some listings could not be processed. Click Resume to retry.";
+                return active() && !failedListing;
+            }
+
+            async function collectExtras(records, metricsThrough) {
+                if (!keys.length || !records.length) return true;
+                const completed = records.filter(record => record.data);
+                const products = completed.map(record => record.data);
+                const metricsProducts = metricsThrough == null ? products : completed
+                    .filter(record => record.sourcePage > metricsThrough).map(record => record.data);
+                let failedExtras = false;
+                async function applyMetrics(type, data) {
+                    if (!active()) return;
+                    await save("metrics", { type, data }, type);
+                    if (!active()) return;
+                    Object.assign(state[type], data);
+                    updateMetrics();
+                }
+                onProgress({ phase: "extras" });
+                await Promise.race([api.renderExtras({
+                    products, metricsProducts, researchSettings: settings, marketplace, searchTerm, page, summary, active,
+                    onProgress(event) { if (active()) onProgress(event); },
+                    reportError(stage, error, context) {
+                        failedExtras = true;
+                        return report(stage, error, context);
+                    },
+                    loadedPages: state.nextPage - from,
+                    rangeMetrics: {
+                        saveHistory: data => applyMetrics("history", data),
+                        saveEstimates: data => applyMetrics("estimates", data),
+                        saveSummary(data) { if (active()) state.savedSummary = data; },
+                    },
+                }), aborted]);
+                if (active() && failedExtras) status.textContent = "Some research details could not be loaded. Click Resume to retry.";
+                return active() && !failedExtras;
+            }
+
             try {
                 refresh();
                 let firstPage;
                 if (replacement) {
                     status.textContent = "";
-                    showPageProgress(replacement, `Refreshing Amazon page ${number.format(from)} of ${number.format(to)}`);
+                    showPageProgress(replacement, () => `Refreshing Amazon page ${number.format(from)} of ${number.format(to)}`);
                     try {
                         firstPage = preparePage(await fetchPage(from, signal, true), from, replacement);
                     } catch (error) {
@@ -834,110 +990,32 @@
                 }
                 if (!active()) return;
                 status.textContent = "";
-                let previousPageFetched = Boolean(firstPage);
-                while (active() && state.nextPage <= to && !state.lastPage) {
-                    const sourcePage = state.nextPage;
-                    const pageLabel = `Amazon page ${number.format(sourcePage)} of ${number.format(to)}`;
-                    if (randomCooldowns && previousPageFetched) {
-                        await waitForPageCooldown(signal, seconds => {
-                            if (active()) showPageProgress(state, `Next request in ${seconds} s · ${pageLabel}`);
-                        });
-                        if (!active()) return;
-                    }
-                    showPageProgress(state, `Loading ${pageLabel}`);
-                    try {
-                        const result = await fetchPage(sourcePage, signal, state.forceFresh);
-                        if (!active()) return;
-                        const page = preparePage(result, sourcePage, state);
-                        await save("page", page, `Amazon page ${sourcePage}`);
-                        if (!active()) return;
-                        applyPage(page);
-                        previousPageFetched = true;
-                        scheduleRefresh();
-                    } catch (error) {
-                        if (error.stale) throw error;
-                        if (!active()) return;
-                        await reportError(state, "Load search page", error, `Amazon page ${sourcePage}`);
-                        if (active()) status.textContent = `Amazon page ${sourcePage} could not be loaded. Click Resume to retry.`;
-                        return;
-                    }
-                }
-                if (!active()) return;
-                pageProgressTarget = undefined;
-                const records = [...state.records.values()];
-                const report = (stage, error, context) => {
-                    if (active()) return reportError(state, stage, error, context);
-                };
-                if (records.length) {
-                    const pending = records.filter(record => !record.done);
-                    let listingsProcessed = records.length - pending.length;
-                    const detail = loadedPagesText(state);
-                    function showListingProgress() {
-                        onProgress({ phase: "listings", completed: listingsProcessed, total: records.length, detail });
-                    }
-                    showListingProgress();
-                    await Promise.race([api.runQueue(pending.map(record => async () => {
-                        if (!active() || failedListing) return;
-                        const context = `ASIN ${record.asin} · Amazon page ${record.sourcePage}`;
-                        try {
-                            const data = await loadListing(record, keys, signal, state.forceFresh,
-                                (stage, error) => report(stage, error, context));
-                            if (!active()) return;
-                            await save("listing", { asin: record.asin, data }, context);
-                            if (!active()) return;
-                            record.data = data;
-                            record.done = true;
-                            listingsProcessed += 1;
-                            showListingProgress();
-                            if (openRecord === record) showDetails(record);
-                            scheduleRefresh();
-                        } catch (error) {
-                            if (error?.stale) throw error;
-                            failedListing = true;
-                            if (!error?.reported) await report("Process listing", error, context);
-                        }
-                    }), 3), aborted]);
+                allowActiveExtension = true;
+                onActiveTargetChange();
+                previousPageFetched = Boolean(firstPage);
+                let metricsThrough = state.completedThrough;
+                let records;
+                while (active()) {
+                    if (!await collectPages()) return;
+                    await waitForTargetWrite();
                     if (!active()) return;
-                    if (failedListing) {
-                        status.textContent = "Some listings could not be processed. Click Resume to retry.";
-                        return;
-                    }
-                    if (keys.length) {
-                        const completed = records.filter(record => record.data);
-                        const products = completed.map(record => record.data);
-                        const metricsProducts = state.completedThrough == null ? products : completed
-                            .filter(record => record.sourcePage > state.completedThrough).map(record => record.data);
-                        let failedExtras = false;
-                        async function applyMetrics(type, data) {
-                            if (!active()) return;
-                            await save("metrics", { type, data }, type);
-                            if (!active()) return;
-                            Object.assign(state[type], data);
-                            updateMetrics();
-                        }
-                        onProgress({ phase: "extras" });
-                        await Promise.race([api.renderExtras({
-                            products, metricsProducts, researchSettings: settings, marketplace, searchTerm, page, summary, active,
-                            onProgress(event) { if (active()) onProgress(event); },
-                            reportError(stage, error, context) {
-                                failedExtras = true;
-                                return report(stage, error, context);
-                            },
-                            loadedPages: state.nextPage - from,
-                            rangeMetrics: {
-                                saveHistory: data => applyMetrics("history", data),
-                                saveEstimates: data => applyMetrics("estimates", data),
-                                saveSummary(data) { if (active()) state.savedSummary = data; },
-                            },
-                        }), aborted]);
-                        if (active() && failedExtras) {
-                            status.textContent = "Some research details could not be loaded. Click Resume to retry.";
-                            return;
-                        }
-                    }
+                    if (hasMorePages()) continue;
+                    pageProgressTarget = undefined;
+                    repaintPageProgress = undefined;
+                    records = [...state.records.values()];
+                    if (!await collectListings(records)) return;
+                    await waitForTargetWrite();
+                    if (!active()) return;
+                    if (hasMorePages()) continue;
+                    if (!await collectExtras(records, metricsThrough)) return;
+                    metricsThrough = state.nextPage - 1;
+                    await waitForTargetWrite();
+                    if (!hasMorePages()) break;
                 }
                 if (!active()) return;
-                state.finishedAt = await save("finish", { summary: state.savedSummary }) || Date.now();
+                allowActiveExtension = false;
+                onActiveTargetChange();
+                state.finishedAt = await save("finish", { expectedTo: state.to, summary: state.savedSummary }) || Date.now();
                 if (!isActiveSearch()) return;
                 state.finished = true;
                 onProgress({ phase: "complete" });
@@ -958,12 +1036,18 @@
                 status.textContent = "The saved range changed in another tab. Reload this search to open it again.";
             } finally {
                 if (running === controller) {
+                    allowActiveExtension = false;
+                    await waitForTargetWrite();
+                }
+                if (running === controller) {
                     if (pageProgressTarget && isActiveSearch()) reportPageProgress(pageProgressTarget);
-                    if (signal.aborted && canResume(from, to, keys)) {
+                    if (signal.aborted && canResume(from, pendingRefresh ? to : state.to, keys)) {
                         status.textContent = pendingRefresh ? "Refresh paused. Click Resume to continue the refresh." :
                             "Page range paused. Click Resume to continue.";
                     }
                     running = undefined;
+                    repaintPageProgress = undefined;
+                    onActiveTargetChange();
                     refresh();
                 }
             }
@@ -974,6 +1058,8 @@
             run,
             canResume,
             extensionPlan,
+            activeTarget,
+            extendActive,
             isStale() { return staleRange; },
             async restore(researchSettings) {
                 try {
@@ -1027,6 +1113,8 @@
             dispose() {
                 running?.abort();
                 running = undefined;
+                allowActiveExtension = false;
+                repaintPageProgress = undefined;
                 clearTimeout(refreshTimer);
                 cancelAnimationFrame(animation);
                 resize.disconnect();
