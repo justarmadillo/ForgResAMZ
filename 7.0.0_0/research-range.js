@@ -31,6 +31,10 @@
         return direction === "asc" ? a - b : b - a;
     }
 
+    function hasRank(record) {
+        return record.data?.rank > 0;
+    }
+
     const valueForSort = {
         rank: row => row.data?.rank || null,
         rocket: row => row.data?.publishedDateInt || null,
@@ -129,13 +133,15 @@
         exclusionInput.autocomplete = "off";
         excludeLabel.append(exclusionInput);
         const exportControls = element("div", "prdm-page-range-export");
+        const removeNoBsr = button("Remove listings without BSR");
+        removeNoBsr.hidden = true;
         const csvSeparator = element("select");
         csvSeparator.setAttribute("aria-label", "CSV separator");
         csvSeparator.add(new Option("Semicolon (;)", ";"));
         csvSeparator.add(new Option("Comma (,)", ","));
         const exportCsv = button("Export CSV");
         exportCsv.disabled = true;
-        exportControls.append(csvSeparator, exportCsv);
+        exportControls.append(removeNoBsr, csvSeparator, exportCsv);
         filters.append(excludeLabel, exportControls);
         const controlsBySort = new Map();
         const table = element("div", "prdm-page-range-table");
@@ -249,6 +255,7 @@
         let sorted = [];
         let exclusions = [];
         let exclusionRevision = 0;
+        let savingBsrFilter = false;
         let sortKey = "original";
         let sortDirection;
         let openRecord;
@@ -407,7 +414,8 @@
             clearTimeout(refreshTimer);
             refreshTimer = undefined;
             const records = [...state.records.values()];
-            sorted = records.filter(record => (sortKey !== "rocket" || record.data?.rank > 0) &&
+            const rankedOnly = state.excludeNoBsr || sortKey === "rocket";
+            sorted = records.filter(record => (!rankedOnly || hasRank(record)) &&
                 !exclusions.some(keyword => record.filterTitle.includes(keyword)));
             if (openRecord && !sorted.includes(openRecord)) hideDetails();
             const value = valueForSort[sortKey];
@@ -415,17 +423,20 @@
             const pages = state.from === state.to ? `Amazon page ${state.from}` : `Amazon pages ${state.from}–${state.to}`;
             const count = `${number.format(records.length)} ${records.length === 1 ? "listing" : "listings"}`;
             const shown = number.format(sorted.length);
-            const countPrefix = sortKey === "rocket" ? `${shown} ranked of ` : exclusions.length ? `${shown} of ` : "";
+            const countPrefix = rankedOnly ? `${shown} ranked of ` : exclusions.length ? `${shown} of ` : "";
             countLabel.textContent = `${pages} · ${countPrefix}${count}`;
             const timestamp = state.finished ? state.finishedAt : state.startedAt || state.updatedAt;
             const datePrefix = state.finished ? "Collected" : state.startedAt ? "Collection started" : "Last saved";
             dateLabel.textContent = timestamp ? `${datePrefix} ${collectionDate.format(timestamp)}` : "Collection date unavailable";
             refreshResults.hidden = !onRefresh || !state.id || (!state.finished && state.nextPage === state.from);
+            removeNoBsr.hidden = !state.finished || Boolean(running) || sortKey === "rocket" ||
+                (!state.excludeNoBsr && records.every(hasRank));
+            removeNoBsr.textContent = state.excludeNoBsr ? "Show listings without BSR" : "Remove listings without BSR";
             exportCsv.disabled = sorted.length === 0;
             table.setAttribute("aria-rowcount", String(sorted.length + 1));
             tableWrapper.hidden = sorted.length === 0;
             empty.hidden = sorted.length > 0;
-            empty.textContent = exclusions.length && records.length ? "No listings match the current filters." : sortKey === "rocket" ?
+            empty.textContent = exclusions.length && records.length ? "No listings match the current filters." : rankedOnly ?
                 (state.finished ? "No listings with a BSR in this range." : "Listings appear here as their BSR becomes available.") :
                 "Results appear here as Amazon pages load.";
             canvas.style.height = `${sorted.length * rowHeight}px`;
@@ -459,6 +470,30 @@
             closeImagePreview();
             viewport.scrollTop = 0;
             refresh();
+        });
+
+        removeNoBsr.addEventListener("click", async () => {
+            const target = state;
+            if (!target?.finished || !isActiveSearch() || removeNoBsr.hidden || removeNoBsr.disabled) return;
+            target.excludeNoBsr = !target.excludeNoBsr;
+            closeImagePreview();
+            viewport.scrollTop = 0;
+            refresh();
+            if (!target.id || !target.lease) return;
+
+            savingBsrFilter = true;
+            removeNoBsr.disabled = true;
+            try {
+                await checkpoint("excludeNoBsr", { id: target.id, lease: target.lease, excludeNoBsr: target.excludeNoBsr });
+            } catch (error) {
+                if (!isActiveSearch() || state !== target) return;
+                saveStatus.textContent = error.stale ? "This saved run changed in another tab. Reload to save its BSR filter." :
+                    "The BSR filter is applied in this tab. It could not be saved.";
+                saveStatus.hidden = false;
+            } finally {
+                savingBsrFilter = false;
+                removeNoBsr.disabled = refreshResults.disabled;
+            }
         });
 
         exportCsv.addEventListener("click", () => {
@@ -519,14 +554,14 @@
         }
 
         function makeState({ from, to, keys, forceFresh, nextPage = from, lastPage, finished, startedAt, finishedAt, completedThrough,
-            updatedAt, history, estimates, errorCount = 0, summary: savedSummary }, settings) {
+            updatedAt, history, estimates, errorCount = 0, summary: savedSummary, excludeNoBsr = false }, settings) {
             return {
                 from, to, keys, settings, forceFresh, startedAt, updatedAt, finishedAt: finishedAt || (finished ? updatedAt : undefined),
                 signature: rangeSignature(from, to, keys), nextPage, lastPage, finished: Boolean(finished), completedThrough,
                 records: new Map(), pageFingerprints: new Set(),
                 showListingDetails: keys.some(key => key !== "ResearchSummary" && key !== "ResearchSuggestedKeywords"),
                 history: Object.assign(Object.create(null), history), estimates: Object.assign(Object.create(null), estimates),
-                savedSummary, errorCount, errors: [], unsavedErrors: [],
+                savedSummary, excludeNoBsr, errorCount, errors: [], unsavedErrors: [],
             };
         }
 
@@ -670,6 +705,7 @@
                 savedTo = saved.to;
                 target.lease = target.errorLease = saved.lease;
                 target.updatedAt = saved.updatedAt;
+                target.excludeNoBsr = saved.excludeNoBsr === true;
             }
             Object.assign(target, { to, signature: rangeSignature(from, to, keys), completedThrough: previousTo,
                 finished: false, finishedAt: undefined });
@@ -775,7 +811,8 @@
             if (extension?.lastPage) return;
             pendingRefresh = refreshExisting ? signature : undefined;
             const restart = !extension && (refreshExisting || state?.signature !== signature || state.finished);
-            const replacement = refreshExisting ? makeState({ from, to, keys, forceFresh: true, startedAt: Date.now() }, settings) : undefined;
+            const replacement = refreshExisting ? makeState({ from, to, keys, forceFresh: true, startedAt: Date.now(),
+                excludeNoBsr: state.excludeNoBsr }, settings) : undefined;
             if (restart && !replacement) {
                 resetView();
                 state = makeState({ from, to, keys, startedAt: Date.now() }, settings);
@@ -931,11 +968,12 @@
                     } else if (restart) {
                         const id = crypto.randomUUID();
                         const exclusionText = exclusionInput.value;
+                        const writing = replacement || state;
                         const saved = await checkpoint("start", { id, lease, expectedId: savedId, expectedTo: savedTo,
-                            plan: { from, to, keys, forceFresh: refreshExisting, exclusionText, randomCooldowns }, firstPage });
+                            plan: { from, to, keys, forceFresh: refreshExisting, exclusionText, randomCooldowns,
+                                excludeNoBsr: writing.excludeNoBsr }, firstPage });
                         savedId = id;
                         savedTo = to;
-                        const writing = replacement || state;
                         writing.id = id;
                         writing.lease = writing.errorLease = lease;
                         writing.startedAt = saved?.startedAt || writing.startedAt;
@@ -1106,6 +1144,7 @@
             setVisible(visible, blocked) {
                 root.hidden = !visible || !state;
                 refreshResults.disabled = Boolean(blocked || staleRange);
+                removeNoBsr.disabled = refreshResults.disabled || savingBsrFilter;
                 if (!root.hidden) queueWindow();
                 else closeImagePreview();
                 return !root.hidden;

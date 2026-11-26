@@ -141,10 +141,10 @@
             pages.delete(rows);
             listings.delete(rows);
             errors.delete(rows);
-            const { from, to, keys, forceFresh, exclusionText = "", randomCooldowns } = message.plan;
+            const { from, to, keys, forceFresh, exclusionText = "", excludeNoBsr, randomCooldowns } = message.plan;
             const startedAt = Date.now();
             result = { key, id, lease, from, to, keys, forceFresh, exclusionText, randomCooldowns: randomCooldowns === true,
-                nextPage: from, finished: false, startedAt, updatedAt: startedAt, errorCount: 0 };
+                excludeNoBsr: excludeNoBsr === true, nextPage: from, finished: false, startedAt, updatedAt: startedAt, errorCount: 0 };
             if (message.firstPage?.number === from) savePage(pages, result, message.firstPage);
             runs.put(result);
         } else if (run?.id !== id || !run) {
@@ -199,6 +199,10 @@
             result = await resultOf(listings.getAll(range, 250));
         } else if (run.lease !== lease) {
             return { stale: true };
+        } else if (operation === "excludeNoBsr") {
+            if (!run.finished || typeof message.excludeNoBsr !== "boolean") return { stale: true };
+            run.excludeNoBsr = message.excludeNoBsr;
+            runs.put(run);
         } else if (operation === "extendActive") {
             const { previousTo, to } = message;
             if (run.lastPage) return { result: { error: "lastPage", to: run.to, lastPage: run.lastPage } };
