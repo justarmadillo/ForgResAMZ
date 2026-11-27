@@ -165,9 +165,12 @@
         let progress = `${count} of ${total} pages saved`;
         if (run.finished) progress = `Completed · ${pagesSaved}`;
         else if (run.lastPage || count === total) progress = `${pagesSaved} · listing details pending`;
+        if (run.retry?.paused) progress = `Paused · ${run.retry.context} · ${pagesSaved}`;
+        else if (run.retry) progress = `${run.retry.manual ? "Paused" : "Waiting to retry"} · ${run.retry.context} · Retry ${run.retry.failures} of 2 after ${collectionDate.format(run.retry.until)}`;
 
         const item = document.createElement("li");
         item.className = "saved-run";
+        if (run.retry?.paused) item.classList.add("forger-scan-paused");
         const information = document.createElement("div");
         const title = makeParagraph("run-title", term);
         title.title = term;
@@ -178,7 +181,7 @@
 
         const actions = document.createElement("div");
         actions.className = "run-actions";
-        const open = makeButton(run.finished ? "View results" : "Resume");
+        const open = makeButton(run.finished && !run.retry ? "View results" : "Resume");
         open.addEventListener("click", () => void actOnRun(run, "open"));
         const remove = makeButton("Delete", "secondary danger");
         remove.setAttribute("aria-expanded", "false");

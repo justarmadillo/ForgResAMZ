@@ -428,7 +428,7 @@
             const timestamp = state.finished ? state.finishedAt : state.startedAt || state.updatedAt;
             const datePrefix = state.finished ? "Collected" : state.startedAt ? "Collection started" : "Last saved";
             dateLabel.textContent = timestamp ? `${datePrefix} ${collectionDate.format(timestamp)}` : "Collection date unavailable";
-            refreshResults.hidden = !onRefresh || !state.id || (!state.finished && state.nextPage === state.from);
+            refreshResults.hidden = !onRefresh || !state.id || Boolean(state.retry) || (!state.finished && state.nextPage === state.from);
             removeNoBsr.hidden = !state.finished || Boolean(running) || sortKey === "rocket" ||
                 (!state.excludeNoBsr && records.every(hasRank));
             removeNoBsr.textContent = state.excludeNoBsr ? "Show listings without BSR" : "Remove listings without BSR";
@@ -529,7 +529,7 @@
         }
 
         function extensionPlan(from, to, keys) {
-            if (staleRange || !state?.finished || !Number.isSafeInteger(to) || to <= state.to ||
+            if (staleRange || !state?.finished || state.retry || !Number.isSafeInteger(to) || to <= state.to ||
                 state.signature !== rangeSignature(from, state.to, keys)) return;
             if (state.lastPage || state.nextPage === state.to + 1) return { lastPage: state.lastPage };
         }
@@ -554,14 +554,14 @@
         }
 
         function makeState({ from, to, keys, forceFresh, nextPage = from, lastPage, finished, startedAt, finishedAt, completedThrough,
-            updatedAt, history, estimates, errorCount = 0, summary: savedSummary, excludeNoBsr = false }, settings) {
+            updatedAt, history, estimates, errorCount = 0, summary: savedSummary, excludeNoBsr = false, retry }, settings) {
             return {
                 from, to, keys, settings, forceFresh, startedAt, updatedAt, finishedAt: finishedAt || (finished ? updatedAt : undefined),
                 signature: rangeSignature(from, to, keys), nextPage, lastPage, finished: Boolean(finished), completedThrough,
                 records: new Map(), pageFingerprints: new Set(),
                 showListingDetails: keys.some(key => key !== "ResearchSummary" && key !== "ResearchSuggestedKeywords"),
                 history: Object.assign(Object.create(null), history), estimates: Object.assign(Object.create(null), estimates),
-                savedSummary, excludeNoBsr, errorCount, errors: [], unsavedErrors: [],
+                savedSummary, excludeNoBsr, retry, errorCount, errors: [], unsavedErrors: [],
             };
         }
 
@@ -712,7 +712,7 @@
         }
 
         function activeTarget() {
-            if (allowActiveExtension && running && !running.signal.aborted && !state.lastPage && isActiveSearch()) return state.to;
+            if (allowActiveExtension && running && !running.signal.aborted && !state.retry && !state.lastPage && isActiveSearch()) return state.to;
         }
 
         async function extendActive(to) {
@@ -836,6 +836,78 @@
                 if (active()) return reportError(state, stage, error, context);
             };
 
+            async function waitForRetry(retry) {
+                function countdown() {
+                    const seconds = Math.max(0, Math.ceil((retry.until - Date.now()) / 1000));
+                    status.textContent = `${retry.context} · Retry ${retry.failures} of 2 in ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+                    return seconds;
+                }
+                if (!countdown()) return;
+                await new Promise(resolve => {
+                    const timer = setInterval(() => { if (!active() || !countdown()) finish(); }, 500);
+                    function finish() {
+                        clearInterval(timer);
+                        signal.removeEventListener("abort", finish);
+                        resolve();
+                    }
+                    signal.addEventListener("abort", finish, { once: true });
+                    if (!active()) finish();
+                });
+            }
+
+            async function recordFailure(kind, item, context, error, failures, failedAt = Date.now()) {
+                const restricted = [401, 403].includes(error.status) || /captcha|requires verification/i.test(error.message);
+                const permanent = error.status >= 400 && error.status < 500 && ![408, 425, 429].includes(error.status);
+                const paused = restricted || permanent || failures >= 3;
+                const until = paused ? 0 : Math.max(failedAt + 8 * 60_000, error.retryAfter || 0);
+                const retry = state.retry = { kind, item, context, failures, paused, until };
+                const reason = failures >= 3 ? `Both retries failed. ${error.message}` : error.message;
+                const entry = paused ? globalThis.productorErrorLog.entry("Paused", reason, context) : undefined;
+                await save("retryState", { retry, entry }, context);
+                if (!active()) return;
+                onActiveTargetChange();
+                if (paused) {
+                    state.errors.push(entry);
+                    if (state.lease) state.errorCount++;
+                    else state.unsavedErrors.push(entry);
+                    errorLog.append(entry);
+                    errorLog.element.open = true;
+                    if (!state.lease) void checkpoint("pauseAlert", { entry }).catch(() => {});
+                    status.textContent = `Paused · ${context}. ${entry.message}. Click Resume when Amazon is available.`;
+                }
+                return retry;
+            }
+
+            async function requestWithRecovery(kind, item, context, request) {
+                let retry = state.retry;
+                if (retry && (retry.kind !== kind || retry.item !== item)) throw new Error("Saved retry does not match the pending request");
+                if (retry?.paused) {
+                    await save("retryState", { retry: null }, context);
+                    retry = state.retry = undefined;
+                }
+                let initialError;
+                if (retry?.inFlight) initialError = new Error("The retry was interrupted before its result was saved");
+                while (active()) {
+                    if (retry && !initialError) {
+                        await waitForRetry(retry);
+                        if (!active()) return;
+                        retry = state.retry = { ...retry, inFlight: true };
+                        await save("retryState", { retry }, context);
+                    }
+                    if (!active()) return;
+                    try {
+                        if (initialError) throw initialError;
+                        if (retry) status.textContent = `Retrying ${context}…`;
+                        return await request();
+                    } catch (error) {
+                        if (!active() || error.stale) throw error;
+                        initialError = undefined;
+                        retry = await recordFailure(kind, item, context, error, (retry?.failures || 0) + 1);
+                        if (!retry || retry.paused) return;
+                    }
+                }
+            }
+
             let previousPageFetched = false;
             async function collectPages() {
                 while (active() && hasMorePages()) {
@@ -849,11 +921,13 @@
                     }
                     showPageProgress(state, () => `Loading ${pageLabel()}`);
                     try {
-                        const result = await fetchPage(sourcePage, signal, state.forceFresh);
-                        if (!active()) return false;
-                        const page = preparePage(result, sourcePage, state);
+                        const page = await requestWithRecovery("page", sourcePage, `Amazon page ${sourcePage}`, async () =>
+                            preparePage(await fetchPage(sourcePage, signal, state.forceFresh), sourcePage, state));
+                        if (!active() || !page) return false;
                         await save("page", page, `Amazon page ${sourcePage}`);
                         if (!active()) return false;
+                        state.retry = undefined;
+                        status.textContent = "";
                         applyPage(page);
                         previousPageFetched = true;
                         scheduleRefresh();
@@ -873,34 +947,75 @@
                 const pending = records.filter(record => !record.done);
                 let listingsProcessed = records.length - pending.length;
                 const detail = loadedPagesText(state);
-                let failedListing = false;
                 function showListingProgress() {
                     onProgress({ phase: "listings", completed: listingsProcessed, total: records.length, detail });
                 }
                 showListingProgress();
-                await Promise.race([api.runQueue(pending.map(record => async () => {
-                    if (!active() || failedListing) return;
-                    const context = `ASIN ${record.asin} · Amazon page ${record.sourcePage}`;
-                    try {
-                        const data = await loadListing(record, keys, signal, state.forceFresh,
-                            (stage, error) => report(stage, error, context));
-                        if (!active()) return;
-                        await save("listing", { asin: record.asin, data }, context);
-                        if (!active()) return;
-                        record.data = data;
-                        record.done = true;
-                        listingsProcessed += 1;
-                        showListingProgress();
-                        if (openRecord === record) showDetails(record);
-                        scheduleRefresh();
-                    } catch (error) {
-                        if (error?.stale) throw error;
-                        failedListing = true;
-                        if (!error?.reported) await report("Process listing", error, context);
+                const contextFor = record => `ASIN ${record.asin} · Amazon page ${record.sourcePage}`;
+                const fetchListing = (record, retrying) => loadListing(record, keys, signal, retrying || state.forceFresh);
+
+                async function storeListing(record, data) {
+                    if (!active()) return;
+                    await save("listing", { asin: record.asin, data }, contextFor(record));
+                    if (!active()) return;
+                    record.data = data;
+                    record.done = true;
+                    listingsProcessed += 1;
+                    showListingProgress();
+                    if (openRecord === record) showDetails(record);
+                    scheduleRefresh();
+                }
+
+                let work = pending;
+                while (work.length && active()) {
+                    const failures = new Map();
+                    if (!state.retry) {
+                        await Promise.race([api.runQueue(work.map(record => async () => {
+                            if (!active() || failures.size) return;
+                            let data;
+                            try {
+                                data = await fetchListing(record, false);
+                            } catch (error) {
+                                if (!active()) return;
+                                const at = Date.now();
+                                failures.set(record, { error, at });
+                                if (failures.size === 1 || (!state.retry?.paused && [401, 403].includes(error.status))) {
+                                    await recordFailure("listing", record.asin, contextFor(record), error, 1, at);
+                                }
+                                return;
+                            }
+                            await storeListing(record, data);
+                        }), 3), aborted]);
+                        if (!active() || state.retry?.paused) return false;
                     }
-                }), 3), aborted]);
-                if (active() && failedListing) status.textContent = "Some listings could not be processed. Click Resume to retry.";
-                return active() && !failedListing;
+                    if (state.retry) {
+                        const first = state.records.get(state.retry.item);
+                        failures.delete(first);
+                        // Responses already in flight can carry a longer server cooldown.
+                        for (const { error } of failures.values()) {
+                            if (error.retryAfter > state.retry.until) {
+                                state.retry.until = error.retryAfter;
+                                await save("retryState", { retry: state.retry }, state.retry.context);
+                            }
+                        }
+                        for (const record of [first, ...failures.keys()]) {
+                            const context = contextFor(record);
+                            if (failures.has(record)) {
+                                const { error, at } = failures.get(record);
+                                const retry = await recordFailure("listing", record.asin, context, error, 1, at);
+                                if (!retry || retry.paused) return false;
+                            }
+                            const data = await requestWithRecovery("listing", record.asin, context, () => fetchListing(record, true));
+                            if (!active() || !data) return false;
+                            await storeListing(record, data);
+                            state.retry = undefined;
+                            status.textContent = "";
+                        }
+                        onActiveTargetChange();
+                    }
+                    work = work.filter(record => !record.done);
+                }
+                return active();
             }
 
             async function collectExtras(records, metricsThrough) {
@@ -940,10 +1055,18 @@
                 refresh();
                 let firstPage;
                 if (replacement) {
+                    if (state.id && state.lease) {
+                        const saved = await checkpoint("claimRefresh", { id: state.id, expectedLease: state.lease,
+                            expectedTo: state.to, lease: crypto.randomUUID() });
+                        state.lease = state.errorLease = saved.lease;
+                        state.retry = saved.retry;
+                    }
                     status.textContent = "";
                     showPageProgress(replacement, () => `Refreshing Amazon page ${number.format(from)} of ${number.format(to)}`);
                     try {
-                        firstPage = preparePage(await fetchPage(from, signal, true), from, replacement);
+                        firstPage = await requestWithRecovery("refresh", from, `Amazon page ${from}`, async () =>
+                            preparePage(await fetchPage(from, signal, true), from, replacement));
+                        if (!firstPage) return;
                     } catch (error) {
                         if (active()) {
                             await reportError(state, "Refresh search page", error, `Amazon page ${from}`);
@@ -970,6 +1093,7 @@
                         const exclusionText = exclusionInput.value;
                         const writing = replacement || state;
                         const saved = await checkpoint("start", { id, lease, expectedId: savedId, expectedTo: savedTo,
+                            expectedLease: replacement ? state.lease : undefined,
                             plan: { from, to, keys, forceFresh: refreshExisting, exclusionText, randomCooldowns,
                                 excludeNoBsr: writing.excludeNoBsr }, firstPage });
                         savedId = id;
@@ -980,7 +1104,7 @@
                         if (exclusionInput.value !== exclusionText) saveExclusions(id, exclusionInput.value);
                     } else if (state.id && state.lease) {
                         const revision = exclusionRevision;
-                        const saved = await checkpoint("claim", { id: state.id, lease, expectedTo: to, randomCooldowns });
+                        const saved = await checkpoint("claim", { id: state.id, lease, expectedLease: state.lease, expectedTo: to, randomCooldowns });
                         state.errorLease = saved.lease;
                         const recovered = await readState(saved, settings, active);
                         if (!active()) return;
@@ -1028,12 +1152,28 @@
                 }
                 if (!active()) return;
                 status.textContent = "";
+                if (state.retry?.kind === "navigation") {
+                    const { item, context } = state.retry;
+                    const page = await requestWithRecovery("navigation", item, context, async () => {
+                        const page = await fetchPage(item, signal, true);
+                        if (!page.records.length) throw new Error("Amazon returned no search results on reload");
+                        return page;
+                    });
+                    if (!active() || !page) return;
+                    await save("retryState", { retry: null }, context);
+                    state.retry = undefined;
+                    status.textContent = "";
+                }
                 allowActiveExtension = true;
                 onActiveTargetChange();
                 previousPageFetched = Boolean(firstPage);
                 let metricsThrough = state.completedThrough;
                 let records;
                 while (active()) {
+                    if (state.retry?.kind === "listing") {
+                        const record = state.records.get(state.retry.item);
+                        if (!record || !await collectListings([record])) return;
+                    }
                     if (!await collectPages()) return;
                     await waitForTargetWrite();
                     if (!active()) return;
@@ -1076,6 +1216,10 @@
                 if (running === controller) {
                     allowActiveExtension = false;
                     await waitForTargetWrite();
+                    if (isActiveSearch() && state?.lease && !staleRange &&
+                        (signal.aborted || (!state.finished && !state.retry))) {
+                        await save("suspendRetry", {}, state.retry?.context).catch(() => {});
+                    }
                 }
                 if (running === controller) {
                     if (pageProgressTarget && isActiveSearch()) reportPageProgress(pageProgressTarget);
@@ -1108,12 +1252,14 @@
                     const recovered = await readState(saved, researchSettings(saved.keys, saved.from), isActiveSearch);
                     if (!isActiveSearch()) return;
                     state = recovered;
+                    if (state.retry?.kind === "refresh") pendingRefresh = state.signature;
                     applyExclusions(saved.exclusionText || "");
                     showErrorLog();
                     refresh();
                     await restoreSummary(recovered, isActiveSearch);
                     if (!recovered.finished && isActiveSearch()) reportSavedProgress(recovered);
-                    return { id: saved.id, from: saved.from, to: saved.to, keys: saved.keys, finished: saved.finished,
+                    return { id: saved.id, from: saved.from, to: saved.to, keys: saved.keys, finished: saved.finished && !saved.retry,
+                        autoRetry: saved.autoRetry, retry: saved.retry,
                         lastPage: saved.lastPage, randomCooldowns: saved.randomCooldowns };
                 } catch (error) {
                     if (isActiveSearch() && !error.stale) showStorageUnavailable();
@@ -1140,7 +1286,10 @@
                 root.hidden = true;
                 saveStatus.hidden = true;
             },
-            pause() { running?.abort(); },
+            pause() {
+                running?.abort();
+                if (state?.retry && state.lease) void save("suspendRetry", {}, state.retry.context).catch(() => {});
+            },
             setVisible(visible, blocked) {
                 root.hidden = !visible || !state;
                 refreshResults.disabled = Boolean(blocked || staleRange);

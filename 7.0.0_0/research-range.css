@@ -394,3 +394,14 @@
 .productor-error-log-entry .productor-error-log-delete-status {
     margin-top: 3px;
 }
+
+.productor-error-log-entry.forger-scan-paused {
+    background: #fff2f2;
+    border-left: 3px solid #b42330;
+    padding-left: 8px;
+}
+.productor-error-log-entry.forger-scan-paused .productor-error-log-message,
+.productor-error-log-entry.forger-scan-paused .productor-error-log-meta {
+    color: #a31b26;
+    font-weight: 600;
+}

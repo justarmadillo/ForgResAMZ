@@ -78,8 +78,8 @@
         const runs = db.transaction("runs").objectStore("runs");
         if (operation === "list") {
             const saved = await resultOf(runs.getAll());
-            return { result: saved.map(({ id, key, from, to, nextPage, lastPage, finished, startedAt, finishedAt, updatedAt, errorCount }) => ({
-                id, key, from, to, nextPage, lastPage, finished, startedAt, finishedAt, updatedAt, errorCount, pagesSaved: nextPage - from,
+            return { result: saved.map(({ id, key, from, to, nextPage, lastPage, finished, startedAt, finishedAt, updatedAt, errorCount, retry }) => ({
+                id, key, from, to, nextPage, lastPage, finished, startedAt, finishedAt, updatedAt, errorCount, retry, pagesSaved: nextPage - from,
             })).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)) };
         }
 
@@ -89,7 +89,7 @@
         }
         const { [researchEnabledKey]: enabled } = await chrome.storage.local.get(researchEnabledKey);
         if (String(enabled) === "false") return { error: "Enable research on Amazon pages in Settings to open this scan." };
-        if (run.finished) {
+        if (run.finished && !run.retry) {
             await chrome.tabs.create({ url: run.key });
             return { result: true };
         }
@@ -114,7 +114,22 @@
         if (last) run.lastPage = number;
     }
 
-    async function handle(key, message) {
+    async function alertPaused(id, message) {
+        let played = false;
+        try {
+            if (!(await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] })).length) {
+                await chrome.offscreen.createDocument({ url: "offscreen.html", reasons: ["DOM_PARSER", "AUDIO_PLAYBACK"],
+                    justification: "Parse product pages and play scan pause alerts" }).catch(error => {
+                    if (!/single offscreen|already exists/i.test(error.message)) throw error;
+                });
+            }
+            played = await chrome.runtime.sendMessage({ cmd: "forgerPlayPauseSound" }) === true;
+        } catch { /* Use the system notification sound when audio is unavailable. */ }
+        await chrome.notifications.create("forger-pause-" + id, { type: "basic", title: "Forger scan paused",
+            message, iconUrl: chrome.runtime.getURL("assets/icons/icon128.png"), silent: played });
+    }
+
+    async function handle(key, message, tabId) {
         const db = await database();
         const { operation, id, lease } = message;
         const readOnly = ["read", "pages", "listings", "reportErrors"].includes(operation);
@@ -134,16 +149,20 @@
         const run = await resultOf(runs.get(key));
         const targetChanged = message.expectedTo !== undefined && run?.to !== message.expectedTo;
         let result;
+        let alert;
 
         if (operation === "read") {
-            result = run;
-        } else if (operation === "start" && !targetChanged && (run?.id ?? null) === (message.expectedId ?? null)) {
+            result = run && { ...run, activeInTab: !run.finished && tabId != null && run.activeTab === tabId,
+                autoRetry: Boolean(run.retry && !run.retry.paused && !run.retry.manual &&
+                tabId != null && tabId === run.retry.tabId) };
+        } else if (operation === "start" && !targetChanged && (!message.expectedLease || run?.lease === message.expectedLease) &&
+            (run?.id ?? null) === (message.expectedId ?? null)) {
             pages.delete(rows);
             listings.delete(rows);
             errors.delete(rows);
             const { from, to, keys, forceFresh, exclusionText = "", excludeNoBsr, randomCooldowns } = message.plan;
             const startedAt = Date.now();
-            result = { key, id, lease, from, to, keys, forceFresh, exclusionText, randomCooldowns: randomCooldowns === true,
+            result = { key, id, lease, activeTab: tabId, from, to, keys, forceFresh, exclusionText, randomCooldowns: randomCooldowns === true,
                 excludeNoBsr: excludeNoBsr === true, nextPage: from, finished: false, startedAt, updatedAt: startedAt, errorCount: 0 };
             if (message.firstPage?.number === from) savePage(pages, result, message.firstPage);
             runs.put(result);
@@ -177,15 +196,20 @@
                 !Number.isSafeInteger(previousTo) || !Number.isSafeInteger(to) || to <= previousTo || run.nextPage !== previousTo + 1 ||
                 typeof lease !== "string" || !lease || lease === run.lease || !Array.isArray(keys) || !Array.isArray(run.keys) ||
                 keys.length !== run.keys.length || !run.keys.every((key, index) => key === keys[index])) return { stale: true };
-            Object.assign(run, { to, lease, completedThrough: previousTo, finished: false, updatedAt: Date.now() });
+            Object.assign(run, { to, lease, activeTab: tabId, completedThrough: previousTo, finished: false, updatedAt: Date.now() });
             delete run.finishedAt;
             if (typeof randomCooldowns === "boolean") run.randomCooldowns = randomCooldowns;
             runs.put(run);
             result = run;
-        } else if (operation === "claim") {
-            if (targetChanged) return { stale: true };
-            if (!run.finished) {
+        } else if (operation === "claim" || operation === "claimRefresh") {
+            if (targetChanged || (message.expectedLease && run.lease !== message.expectedLease)) return { stale: true };
+            if (!run.finished || operation === "claimRefresh") {
                 run.lease = lease;
+                run.activeTab = tabId;
+                if (run.retry) {
+                    run.retry.tabId = tabId;
+                    run.retry.manual = false;
+                }
                 if (typeof message.randomCooldowns === "boolean") run.randomCooldowns = message.randomCooldowns;
                 run.updatedAt = Date.now();
                 runs.put(run);
@@ -199,6 +223,25 @@
             result = await resultOf(listings.getAll(range, 250));
         } else if (run.lease !== lease) {
             return { stale: true };
+        } else if (operation === "retryState") {
+            const retry = message.retry;
+            if (retry && (!["page", "listing", "refresh", "navigation"].includes(retry.kind) || typeof retry.context !== "string" ||
+                !Number.isInteger(retry.failures) || retry.failures < 1 || retry.failures > 3 ||
+                !Number.isFinite(retry.until) || (run.finished && retry.kind !== "refresh"))) return { stale: true };
+            if (retry?.paused && !run.retry?.paused) {
+                const entry = message.entry;
+                if (!entry || entry.stage !== "Paused" || typeof entry.message !== "string") return { stale: true };
+                errors.add({ ...entry, key });
+                run.errorCount = (run.errorCount || 0) + 1;
+                alert = retry.context + ": " + entry.message;
+            }
+            run.retry = retry ? { ...retry, tabId } : undefined;
+            if (retry?.paused) delete run.activeTab;
+            runs.put(run);
+        } else if (operation === "suspendRetry") {
+            delete run.activeTab;
+            if (run.retry) run.retry.manual = true;
+            runs.put(run);
         } else if (operation === "excludeNoBsr") {
             if (!run.finished || typeof message.excludeNoBsr !== "boolean") return { stale: true };
             run.excludeNoBsr = message.excludeNoBsr;
@@ -224,10 +267,15 @@
             run.errorCount = (run.errorCount || 0) + 1;
             runs.put(run);
         } else if (operation === "page" && run.nextPage === message.number) {
+            if (run.retry?.kind === "page" && run.retry.item === message.number) delete run.retry;
             savePage(pages, run, message);
             runs.put(run);
         } else if (operation === "listing") {
             listings.put({ key, asin: message.asin, data: message.data });
+            if (run.retry?.kind === "listing" && run.retry.item === message.asin) {
+                delete run.retry;
+                runs.put(run);
+            }
         } else if (operation === "metrics" && ["history", "estimates"].includes(message.type)) {
             await Promise.all(Object.entries(message.data).map(async ([asin, data]) => {
                 const listing = await resultOf(listings.get([key, asin]));
@@ -236,6 +284,7 @@
         } else if (operation === "finish") {
             if (targetChanged) return { stale: true };
             run.finished = true;
+            delete run.activeTab;
             run.summary = message.summary;
             run.finishedAt = run.updatedAt = Date.now();
             runs.put(run);
@@ -244,6 +293,7 @@
             return { stale: true };
         }
         await committed;
+        if (alert) await alertPaused(id, alert).catch(() => {});
         return { result };
     }
 
@@ -266,7 +316,11 @@
         if (sender.frameId !== 0) return false;
         const key = searchKey(sender.url);
         if (!key) return false;
-        const request = operation === "consumeResume" ? consumeResume(sender.tab?.id, key, message.id) : handle(key, message);
+        if (operation === "pauseAlert" && message.entry?.stage === "Paused") {
+            alertPaused(message.entry.entryId, String(message.entry.context).slice(0, 150)).then(() => reply({}), () => reply({}));
+            return true;
+        }
+        const request = operation === "consumeResume" ? consumeResume(sender.tab?.id, key, message.id) : handle(key, message, sender.tab?.id);
         request.then(reply, error => reply({ unavailable: true,
             error: { message: error?.message || String(error), stack: error?.stack } }));
         return true;

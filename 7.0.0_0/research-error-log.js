@@ -10,6 +10,7 @@
 
     function renderEntry(entry) {
         const row = element("li", "productor-error-log-entry");
+        if (entry.stage === "Paused") row.classList.add("forger-scan-paused");
         const date = new Date(entry.at);
         const time = element("time", "");
         if (Number.isFinite(date.getTime())) {

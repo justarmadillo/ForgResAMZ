@@ -191,9 +191,7 @@
         const url = new URL(searchUrl);
         url.searchParams.set("page", pageNumber);
         url.searchParams.set("ref", `sr_pg_${pageNumber}`);
-        const response = await fetch(url, { signal, cache: forceFresh ? "reload" : "default" });
-        if (!response.ok) throw new Error(`Amazon returned ${response.status}`);
-        return response.text();
+        return globalThis.productorRangeFetch(url, { signal, cache: forceFresh ? "reload" : "default" });
     }
 
     function amazonImageUrl(source) {
@@ -281,12 +279,50 @@
         if (searchConfig && !currentSearch?.active()) show(searchConfig.message, searchConfig.api);
     }
 
+    // A browser reload can leave an unfinished cooldown on an Amazon error document,
+    // where the normal results-card observer has nothing to attach to.
+    let recoveryAnchor;
+    async function restoreOnErrorPage() {
+        if (window.top !== window || document.querySelector(cardSelector)) return;
+        const status = performance.getEntriesByType("navigation")[0]?.responseStatus;
+        const restricted = status === 401 || status === 403 ||
+            document.querySelector('#captchacharacters, form[action*="/errors/validateCaptcha"]');
+        const dogPage = document.querySelector('img[alt*="dogs of amazon" i], img[src*="/error/" i]') ||
+            /dogs of amazon/i.test(document.body?.textContent || "") || /^sorry!|service unavailable/i.test(document.title);
+        if (!restricted && !dogPage && !(status >= 500)) return;
+        const page = location.href;
+        const send = (operation, fields) => chrome.runtime.sendMessage({ cmd: "productorRangeCheckpoint", operation, ...fields });
+        const run = (await send("read"))?.result;
+        if ((!run?.retry && !run?.activeInTab) || location.href !== page) return;
+        if (run.activeInTab && !run.retry) {
+            const item = Number(new URL(page).searchParams.get("page")) || 1;
+            const context = `Reload of Amazon page ${item}`;
+            const retry = { kind: "navigation", item, context, failures: 1, paused: Boolean(restricted),
+                until: restricted ? 0 : Date.now() + 8 * 60_000 };
+            const entry = restricted ? globalThis.productorErrorLog.entry("Paused", "Amazon requires verification", context) : undefined;
+            const written = await send("retryState", { id: run.id, lease: run.lease, retry, entry });
+            if (!written || written.stale || written.unavailable || restricted) return;
+        }
+        if (restricted) {
+            if (run.autoRetry) {
+                const entry = globalThis.productorErrorLog.entry("Paused", "Amazon requires verification", run.retry.context);
+                await send("retryState", { id: run.id, lease: run.lease, entry, retry: { ...run.retry, paused: true, until: 0 } });
+            }
+            return;
+        }
+        recoveryAnchor = document.createElement("div");
+        document.body.prepend(recoveryAnchor);
+        await chrome.runtime.sendMessage({ cmd: "getItemSearchResultsPage", page });
+    }
+    document.addEventListener("DOMContentLoaded", () => { restoreOnErrorPage().catch(console.error); }, { once: true });
+
     function show(message, api) {
         const { page, settings } = message;
         if (page !== location.href || currentSearch?.active()) return;
         searchConfig = { message, api };
         disposeSearch();
-        const list = [...document.querySelectorAll(".s-result-list")].find(node => node.querySelector(cardSelector));
+        const list = [...document.querySelectorAll(".s-result-list")].find(node => node.querySelector(cardSelector)) ||
+            (recoveryAnchor?.isConnected ? recoveryAnchor : undefined);
         if (!list) return;
         const searchUrl = new URL(page);
         const firstPage = Number(searchUrl.searchParams.get("page")) || 1;
@@ -372,30 +408,22 @@
             onActiveTargetChange: updateStart,
             fetchPage: (pageNumber, signal, forceFresh) => readRangePage(searchUrl, pageNumber, signal, forceFresh),
             onRefresh: plan => startResearch(plan, true),
-            async loadListing(record, keys, signal, forceFresh, reportError) {
+            async loadListing(record, keys, signal, forceFresh) {
                 let data;
                 if (keys.some(key => !localFields.has(key))) {
                     const url = new URL(record.url);
                     url.searchParams.set("psc", "1");
                     const outcome = await requestProduct("researchProduct", { asin: record.asin, url: url.href,
-                        isAdvertising: record.isAdvertising, fields: keys, forceFresh });
+                        isAdvertising: record.isAdvertising, fields: keys, forceFresh, rangeScan: true });
                     data = outcome.result;
                     if (outcome.error || !data?.asin) {
-                        await reportError("Load listing details", outcome.error || "No listing details returned");
-                        if (!data?.asin) throw Object.assign(new Error("Listing details could not be loaded"), { reported: true });
+                        throw listingError(outcome.error, "No listing details returned");
                     }
                 } else if (active() && !signal.aborted) {
-                    let outcome;
-                    if (forceFresh) outcome = await requestProduct("researchProductBasics", { asin: record.asin, forceFresh });
-                    else {
-                        const waiting = getListingLookup(record.asin, true);
-                        drainListings();
-                        outcome = await waiting.promise;
-                    }
+                    const outcome = await requestProduct("researchProductBasics", { asin: record.asin, forceFresh, rangeScan: true });
                     data = outcome.result;
                     if (outcome.error || !data) {
-                        await reportError("Load listing rank and date", outcome.error || "No listing rank or date response returned");
-                        if (!data) throw Object.assign(new Error("Listing data could not be loaded"), { reported: true });
+                        throw listingError(outcome.error, "No listing rank or date response returned");
                     }
                 }
                 const cached = forceFresh ? undefined : listingLookups.get(record.asin)?.result;
@@ -414,6 +442,10 @@
         list.before(root);
         renderToolbar({});
 
+        function listingError(error, fallback) {
+            return Object.assign(new Error(error?.message || error || fallback), { status: error?.status, retryAfter: error?.retryAfter });
+        }
+
         function getListingLookup(asin, retryFailed = false) {
             const previous = listingLookups.get(asin);
             if (previous && !(retryFailed && previous.result === null)) return previous;
@@ -425,7 +457,7 @@
         }
 
         function drainListings() {
-            while (active() && pendingListings < 3 && queuedListings.length) {
+            while (active() && !rangeAttempt && rangeResults.element.hidden && pendingListings < 3 && queuedListings.length) {
                 const asin = queuedListings.shift();
                 pendingListings += 1;
                 requestProduct("researchProductBasics", { asin }).then(outcome => {
@@ -519,7 +551,7 @@
             active,
             dispose() {
                 disposed = true;
-                pauseResearch?.();
+                if (!rangeAttempt) pauseResearch?.();
                 rangeResults.dispose();
                 list.classList.remove("prdm-range-grid-hidden");
                 observer.disconnect();
@@ -762,7 +794,6 @@
 
             try {
                 if (rangeMode) {
-                    scanCards();
                     const rangeRun = rangeResults.run({ from: rangeFrom.valueAsNumber, to: attempt.to,
                         settings: { ...researchSettings, rangeFrom: rangeFrom.valueAsNumber },
                         keys, status, refreshExisting, randomCooldowns: cooldownInput.checked });
@@ -817,18 +848,20 @@
         rangeResults.restore((keys, from) => ({ ...Object.fromEntries(keys.map(key => [key, true])),
             MIv2Token: settings.MIv2Token || "", SearchPage: true, rangeFrom: from })).then(async saved => {
             if (!active()) return;
-            const resume = saved && !saved.finished && await rangeResults.consumeResume(saved.id);
+            const requestedResume = saved && !saved.finished && await rangeResults.consumeResume(saved.id);
+            const resume = requestedResume || saved?.autoRetry;
             if (!active()) return;
             recovering = false;
             if (saved) {
                 applySavedPlan(saved);
                 cooldownInput.checked = saved.randomCooldowns === true;
-                if (!saved.finished) status.textContent = "Saved progress restored. Click Resume to continue.";
+                if (saved.retry?.paused) status.textContent = `Paused · ${saved.retry.context}. Click Resume when Amazon is available.`;
+                else if (!saved.finished) status.textContent = "Saved progress restored. Click Resume to continue.";
                 else if (saved.lastPage) status.textContent = `Saved results restored. Amazon results ended on page ${saved.lastPage}.`;
                 else status.textContent = "Saved results restored. Increase To page to extend this run.";
             }
             updateStart();
-            if (resume) startResearch(saved);
+            if (resume) startResearch(saved, saved.retry?.kind === "refresh");
             else scanCards();
         });
     }
