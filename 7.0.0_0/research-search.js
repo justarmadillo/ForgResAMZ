@@ -10,18 +10,17 @@
         /^過去1か月で\s*(.+?)\s*点以上購入されました$/,
     ];
     const purchaseUnits = { k: 1_000, mil: 1_000, m: 1_000_000, 万: 10_000 };
-    const keywordFields = [
-        ["ResearchFocusKeywords", "Focus keywords"],
-        ["ResearchAllKeywords", "All keywords"],
-        ["ResearchLongTailKeywords", "Long-tail keywords"],
-        ["ResearchSuggestedKeywords", "Keyword suggestions"],
-    ];
-    const additionalFields = [
+    // Keep the field order stable so existing page-range checkpoints can be resumed.
+    const researchFields = [
+        ["ResearchFocusKeywords", "Focus keywords", "main"],
+        ["ResearchAllKeywords", "All keywords", "main"],
+        ["ResearchLongTailKeywords", "Long-tail keywords", "main"],
+        ["ResearchSuggestedKeywords", "Keyword suggestions", "main"],
         ["ResearchCategoriesBsr", "Sales rank categories"],
         ["ResearchCategoryBsrLast90Days", "90-day average BSR"],
         ["ResearchEstimatedSales", "Estimated sales"],
         ["ResearchReviews", "Reviews and ratings"],
-        ["ResearchPrice", "Price"],
+        ["ResearchPrice", "Price", "main"],
         ["ResearchAsin", "ASIN"],
         ["ResearchBrand", "Brand"],
         ["ResearchIsAmazonChoice", "Amazon’s Choice"],
@@ -333,14 +332,14 @@
         const root = makeElement("div", "", "productor-style-container productor-research-overview mb-5");
         const form = makeElement("form", "", "rounded border border-black/10 bg-white p-3 shadow-sm");
         const choices = makeElement("fieldset", "", "border-0 p-0");
-        const keywordChoices = makeFieldChoices(keywordFields);
+        const mainChoices = makeFieldChoices(researchFields.filter(([, , group]) => group === "main"));
         const moreOptions = makeElement("details", "", "mt-3");
         const moreLabel = makeElement("summary", "More research options", "cursor-pointer text-sm font-semibold");
-        const extraChoices = makeFieldChoices(additionalFields.filter(([key]) =>
-            key !== "ResearchCategoryBsrLast90Days" || settings.MIv2Token));
+        const extraChoices = makeFieldChoices(researchFields.filter(([key, , group]) =>
+            group !== "main" && (key !== "ResearchCategoryBsrLast90Days" || settings.MIv2Token)));
         extraChoices.classList.add("mt-2");
         moreOptions.append(moreLabel, extraChoices);
-        choices.append(makeElement("legend", "Forger keyword tools", "mb-2 text-base font-semibold"), keywordChoices, moreOptions);
+        choices.append(makeElement("legend", "Forger keyword tools", "mb-2 text-base font-semibold"), mainChoices, moreOptions);
 
         const actions = makeElement("div", "", "mt-3 flex flex-wrap items-center gap-2");
         const start = makeElement("button", "Start", "btn btn-primary btn-sm");
@@ -570,7 +569,8 @@
         };
 
         function selectedKeys() {
-            return [...choices.querySelectorAll("input:checked")].map(input => input.name);
+            const checkedKeys = new Set([...choices.querySelectorAll("input:checked")].map(input => input.name));
+            return researchFields.filter(([key]) => checkedKeys.has(key)).map(([key]) => key);
         }
 
         function updateStart() {
