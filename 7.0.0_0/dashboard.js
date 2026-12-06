@@ -192,22 +192,20 @@
         const enabled = $("price-enabled");
         const controls = $("price-controls");
         const formatter = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+        const floor = Number(minSlider.min);
+        const ceiling = Number(maxSlider.max);
+        const percent = value => 100 * ((value - floor) / (ceiling - floor));
 
-        function syncSliders(resize) {
-            if (resize) {
-                const highest = Math.max(min.valueAsNumber || 0, max.valueAsNumber || 0);
-                minSlider.max = maxSlider.max = Math.max(100, Math.ceil(highest / 50) * 50);
-            }
-            const ceiling = Number(maxSlider.max);
-            minSlider.value = min.value || 0;
+        function syncSliders() {
+            minSlider.value = min.value || floor;
             maxSlider.value = max.value || ceiling;
-            const low = 100 * minSlider.valueAsNumber / ceiling;
-            const high = 100 * maxSlider.valueAsNumber / ceiling;
+            const low = percent(minSlider.valueAsNumber);
+            const high = percent(maxSlider.valueAsNumber);
             controls.style.setProperty("--low", Math.min(low, high) + "%");
             controls.style.setProperty("--high", Math.max(low, high) + "%");
             minSlider.style.zIndex = low > 50 ? "2" : "";
-            minSlider.setAttribute("aria-valuetext", min.value ? formatter.format(min.valueAsNumber) : "No minimum");
-            maxSlider.setAttribute("aria-valuetext", max.value ? formatter.format(max.valueAsNumber) : "No maximum");
+            minSlider.setAttribute("aria-valuetext", formatter.format(minSlider.valueAsNumber));
+            maxSlider.setAttribute("aria-valuetext", formatter.format(maxSlider.valueAsNumber));
         }
 
         function syncEnabled() {
@@ -216,23 +214,24 @@
         }
 
         minSlider.oninput = () => {
-            const limit = max.validity.valid && max.value ? max.valueAsNumber : Infinity;
+            const limit = max.validity.valid ? max.valueAsNumber : ceiling;
             min.value = Math.min(minSlider.valueAsNumber, limit).toFixed(2);
             syncSliders();
         };
         maxSlider.oninput = () => {
-            max.value = Math.max(maxSlider.valueAsNumber, min.valueAsNumber || 0).toFixed(2);
+            const limit = min.validity.valid ? min.valueAsNumber : floor;
+            max.value = Math.max(maxSlider.valueAsNumber, limit).toFixed(2);
             syncSliders();
         };
         for (const field of [min, max]) {
-            field.oninput = () => syncSliders(true);
+            field.oninput = syncSliders;
             field.onchange = () => {
-                if (field.value && field.validity.valid) field.value = field.valueAsNumber.toFixed(2);
-                syncSliders(true);
+                if (field.validity.valid) field.value = field.valueAsNumber.toFixed(2);
+                syncSliders();
             };
         }
         enabled.onchange = syncEnabled;
-        syncSliders(true);
+        syncSliders();
         syncEnabled();
     }
 
@@ -240,14 +239,10 @@
         if (!$("price-enabled").checked) return;
         const min = $("price-min");
         const max = $("price-max");
-        if (!min.value && !max.value) return;
         if (!min.validity.valid || !max.validity.valid) throw new Error("Enter prices in dollars and cents.");
-        const lower = min.value ? Math.round(min.valueAsNumber * 100) : null;
-        const upper = max.value ? Math.round(max.valueAsNumber * 100) : null;
-        if ((lower !== null && !Number.isSafeInteger(lower)) || (upper !== null && !Number.isSafeInteger(upper))) {
-            throw new Error("Enter a smaller price.");
-        }
-        if (lower !== null && upper !== null && lower > upper) {
+        const lower = Math.round(min.valueAsNumber * 100);
+        const upper = Math.round(max.valueAsNumber * 100);
+        if (lower > upper) {
             throw new Error("The minimum price must be at or below the maximum price.");
         }
         return { min: lower, max: upper };

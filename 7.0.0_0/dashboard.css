@@ -127,7 +127,7 @@ summary { cursor: pointer; color: var(--blue-dark); font-size: .875rem; font-wei
     margin-inline: 8px;
     height: 5px;
     border-radius: 5px;
-    background: linear-gradient(to right, #d7e2f4 var(--low, 17%), var(--blue) var(--low, 17%) var(--high, 100%), #d7e2f4 var(--high, 100%));
+    background: linear-gradient(to right, #d7e2f4 var(--low, 0%), var(--blue) var(--low, 0%) var(--high, 100%), #d7e2f4 var(--high, 100%));
 }
 .price-slider input[type="range"] {
     appearance: none;
