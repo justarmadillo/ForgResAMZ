@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Forger Research</title>
+    <link rel="stylesheet" href="dashboard.css">
+    <script src="research-fetch.js" defer></script>
+    <script src="research-page.js" defer></script>
+    <script src="dashboard-results.js" defer></script>
+    <script src="dashboard.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+    <div class="topbar-inner"><img src="assets/icons/icon48.png" alt="" width="30" height="30"><span>Forger</span></div>
+</header>
+<main>
+    <div class="page-heading">
+        <h1>Research dashboard</h1>
+        <span class="marketplace"><span class="marketplace-label">Marketplace</span> Amazon.com</span>
+    </div>
+    <p id="message" role="status" hidden></p>
+    <div class="layout">
+        <aside>
+            <section>
+                <h2>New keyword run</h2>
+                <form id="start">
+                    <div class="keyword-controls">
+                        <label>Saved keyword lists <select id="keyword-list"></select></label>
+                        <label>Keywords <textarea id="keywords" rows="5" required placeholder="One keyword per line"></textarea></label>
+                        <details class="keyword-manager">
+                            <summary>Manage keyword lists</summary>
+                            <label>List name <input id="keyword-list-name" maxlength="100" placeholder="e.g. Summer shirts"></label>
+                            <div class="actions">
+                                <button id="save-keyword-list" type="button">Save list</button>
+                                <button id="delete-keyword-list" type="button" class="quiet-button">Delete list</button>
+                            </div>
+                        </details>
+                    </div>
+                    <div class="range">
+                        <label>From page <input id="from" type="number" min="1" value="1" required></label>
+                        <label>To page <input id="to" type="number" min="1" value="3" required></label>
+                    </div>
+                    <fieldset>
+                        <legend>Search filters</legend>
+                        <div id="choices"></div>
+                        <div class="price-filter">
+                            <label class="choice"><input type="checkbox" id="price-enabled" checked> Price range (USD)</label>
+                            <div id="price-controls">
+                                <div class="price-slider">
+                                    <input id="price-min-slider" type="range" min="0" max="100" step="0.01" value="17" aria-label="Minimum price slider in dollars">
+                                    <input id="price-max-slider" type="range" min="0" max="100" step="0.01" value="100" aria-label="Maximum price slider in dollars">
+                                </div>
+                                <div class="range">
+                                    <label>Min price <input id="price-min" type="number" min="0" step="0.01" value="17.00" placeholder="Any"></label>
+                                    <label>Max price <input id="price-max" type="number" min="0" step="0.01" placeholder="Any"></label>
+                                </div>
+                            </div>
+                        </div>
+                    </fieldset>
+                    <label class="choice"><input type="checkbox" id="spacing"> Use random page cooldowns</label>
+                    <button id="start-run" class="primary-button">Start run</button>
+                </form>
+            </section>
+            <section>
+                <h2>Saved runs</h2>
+                <div id="saved"></div>
+            </section>
+        </aside>
+        <div>
+            <section id="active" hidden>
+                <div class="section-heading">
+                    <h2 id="heading">Run progress</h2>
+                    <span id="run-state" class="run-state"></span>
+                </div>
+                <p id="run-settings" class="muted"></p>
+                <div class="progress-meters">
+                    <div class="progress-meter">
+                        <div class="meter-heading"><span id="page-meter-label">Search pages</span><span id="page-percent">0%</span></div>
+                        <progress id="page-meter" max="100" value="0" aria-labelledby="page-meter-label" aria-describedby="progress"></progress>
+                        <p id="progress" class="muted"></p>
+                    </div>
+                    <div class="progress-meter">
+                        <div class="meter-heading"><span id="detail-meter-label">Listing details</span><span id="detail-percent">0%</span></div>
+                        <progress id="detail-meter" max="100" value="0" aria-labelledby="detail-meter-label" aria-describedby="detail-status"></progress>
+                        <p id="detail-status" class="muted"></p>
+                    </div>
+                </div>
+                <div id="phase-announcement" class="visually-hidden" role="status"></div>
+                <div class="actions">
+                    <button id="pause" type="button">Pause</button>
+                    <button id="resume" type="button">Resume</button>
+                    <button type="button" id="load-details" hidden>Resume listing details</button>
+                    <a id="inspect" target="_blank" rel="noopener noreferrer">Open Amazon page</a>
+                    <a id="inspect-listing" target="_blank" rel="noopener noreferrer" hidden>Inspect failed listing</a>
+                </div>
+                <details><summary>Keyword progress</summary><ol id="queue"></ol></details>
+            </section>
+            <section aria-labelledby="results-heading">
+                <div class="results-heading">
+                    <h2 id="results-heading">Combined results <span id="count" role="status"></span></h2>
+                    <div class="results-actions" id="results-actions" hidden>
+                        <button type="button" id="export-results">Export CSV</button>
+                    </div>
+                </div>
+                <form id="result-filters" hidden>
+                    <div class="result-filter-grid">
+                        <label>Find title or ASIN <input id="find-product" type="search" placeholder="Search these results"></label>
+                        <label>Matched keyword <select id="result-keyword"><option value="">All keywords</option></select></label>
+                        <label>Sort by <select id="result-sort">
+                            <option value="">Collection order</option>
+                            <option value="rank">Best sales rank (BSR)</option>
+                            <option value="date">Newest added</option>
+                            <option value="rocket">Rocket sellers (newest with BSR)</option>
+                            <option value="bought">Most bought in past month</option>
+                        </select></label>
+                    </div>
+                    <div class="result-filter-grid">
+                        <label>Exclude keywords <input id="exclude-words" type="search" placeholder="Comma-separated words or phrases"></label>
+                        <label>Hide listings added before <input id="result-date" type="date"></label>
+                        <label>Minimum bought in past month <input id="min-bought" type="number" min="0" step="1" placeholder="Any"></label>
+                    </div>
+                    <div class="result-filter-toggles">
+                        <label class="choice"><input id="hide-unranked" type="checkbox"> Only listings with BSR</label>
+                        <label class="choice"><input id="hide-sponsored" type="checkbox"> Hide sponsored-only listings</label>
+                        <button type="reset">Reset filters</button>
+                    </div>
+                </form>
+                <p id="empty">Start a run or select a saved run to see products.</p>
+                <div class="table-wrap" id="results" hidden>
+                    <table>
+                        <thead><tr><th scope="col">Product</th><th scope="col">Price</th><th scope="col">BSR</th><th scope="col">Date added</th><th scope="col">Bought in past month</th><th scope="col">Matched keywords</th></tr></thead>
+                        <tbody id="products"></tbody>
+                    </table>
+                </div>
+                <div class="actions" id="result-pages" hidden>
+                    <button type="button" id="result-prev">Previous</button>
+                    <span id="result-page"></span>
+                    <button type="button" id="result-next">Next</button>
+                </div>
+            </section>
+            <section>
+                <h2>Settings</h2>
+                <details id="filter-settings">
+                    <summary>Manage search filters</summary>
+                    <div id="filter-list"></div>
+                    <form id="filter-form">
+                        <label>Name <input id="filter-name" required maxlength="100"></label>
+                        <label>Amazon URL code <input id="filter-code" required placeholder="e.g. rh=p_36:1700-"></label>
+                        <div class="actions"><button id="save-filter">Add filter</button><button type="button" id="cancel-edit" hidden>Cancel edit</button></div>
+                    </form>
+                </details>
+            </section>
+        </div>
+    </div>
+</main>
+<dialog id="image-preview" aria-labelledby="preview-title">
+    <form method="dialog">
+        <h2 id="preview-title"></h2>
+        <button aria-label="Close preview">Close</button>
+    </form>
+    <img id="preview-image" alt="">
+    <p id="preview-error" role="status" hidden>Image unavailable.</p>
+</dialog>
+</body>
+</html>
