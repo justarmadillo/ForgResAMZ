@@ -5,8 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Forger Research</title>
     <link rel="stylesheet" href="dashboard.css">
+    <link rel="stylesheet" href="research-keyword-skips.css">
     <script src="research-fetch.js" defer></script>
     <script src="research-page.js" defer></script>
+    <script src="research-keyword-skips.js" defer></script>
     <script src="dashboard-results.js" defer></script>
     <script src="dashboard.js" defer></script>
 </head>
@@ -59,11 +61,12 @@
                         </div>
                     </fieldset>
                     <label class="choice"><input type="checkbox" id="spacing"> Use random page cooldowns</label>
-                    <button id="start-run" class="primary-button">Start run</button>
+                    <button id="start-run" class="primary-button">Review search URLs</button>
                 </form>
             </section>
+            <section id="skip-keywords"></section>
             <section>
-                <h2>Saved runs</h2>
+                <h2 id="saved-runs-title" tabindex="-1">Saved runs</h2>
                 <div id="saved"></div>
             </section>
         </aside>
@@ -87,10 +90,12 @@
                     </div>
                 </div>
                 <div id="phase-announcement" class="visually-hidden" role="status"></div>
+                <div id="skipped-listings"></div>
                 <div class="actions">
                     <button id="pause" type="button">Pause</button>
                     <button id="resume" type="button">Resume</button>
                     <button type="button" id="load-details" hidden>Resume listing details</button>
+                    <label class="choice"><input id="fast-listing-checks" type="checkbox" autocomplete="off"> Fast mode (10 at a time)</label>
                     <a id="inspect" target="_blank" rel="noopener noreferrer">Open Amazon page</a>
                     <a id="inspect-listing" target="_blank" rel="noopener noreferrer" hidden>Inspect failed listing</a>
                 </div>
@@ -154,6 +159,23 @@
         </div>
     </div>
 </main>
+<dialog id="search-review" aria-labelledby="search-review-title" aria-describedby="search-review-help">
+    <h2 id="search-review-title">Review search URLs</h2>
+    <p id="search-review-help">Open each keyword’s starting page to check your Amazon filters. Go back to change your selection or edit filter codes in Settings.</p>
+    <ul id="search-review-urls"></ul>
+    <form method="dialog" class="actions">
+        <button value="cancel" autofocus>Back</button>
+        <button id="confirm-search" value="start" class="primary-button">Start search</button>
+    </form>
+</dialog>
+<dialog id="delete-run" aria-labelledby="delete-run-title" aria-describedby="delete-run-help">
+    <h2 id="delete-run-title">Delete saved run</h2>
+    <p id="delete-run-help"></p>
+    <form method="dialog" class="actions">
+        <button value="cancel" autofocus>Cancel</button>
+        <button value="delete">Delete run</button>
+    </form>
+</dialog>
 <dialog id="image-preview" aria-labelledby="preview-title">
     <form method="dialog">
         <h2 id="preview-title"></h2>

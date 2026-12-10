@@ -74,6 +74,10 @@
         return offers.size === 1 ? offers.values().next().value : null;
     }
 
+    function listingTitle(card, asin, image = card.querySelector("img.s-image")) {
+        return card.querySelector("h2")?.textContent.trim() || image?.alt.trim() || asin;
+    }
+
     function parseSearchPage(html, searchUrl, sourcePage) {
         const template = document.createElement("template");
         template.innerHTML = html;
@@ -89,7 +93,7 @@
             const link = card.querySelector('h2 a, a.s-access-detail-page, a');
             if (!/^[A-Z0-9]{10}$/.test(asin || "") || link?.getAttribute("href")?.includes("primevideo.")) continue;
             const thumb = card.querySelector('img.s-image[data-image-latency="s-product-image"]') || card.querySelector("img.s-image");
-            const title = card.querySelector("h2")?.textContent.trim() || thumb?.alt.trim() || asin;
+            const title = listingTitle(card, asin, thumb);
             const isAdvertising = isSponsored(card);
             records.push({ asin, title, ...listingImages(thumb), sourcePage, position, isAdvertising, purchases: pastMonthPurchases(card),
                 priceCents: isUS ? searchPriceCents(card) : null, url: new URL(`/dp/${asin}/`, searchUrl).href });
@@ -101,5 +105,5 @@
         return { records, selectedPage, last, noResults };
     }
 
-    globalThis.productorSearchPage = { cardSelector, pastMonthPurchases, parseSearchPage, isSponsored, amazonImageUrl };
+    globalThis.productorSearchPage = { cardSelector, pastMonthPurchases, parseSearchPage, isSponsored, amazonImageUrl, listingTitle };
 })();

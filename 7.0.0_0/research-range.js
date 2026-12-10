@@ -108,16 +108,24 @@
         });
     }
 
-    function create({ api, fetchPage, loadListing, onRefresh, onProgress = () => {}, onActiveTargetChange = () => {},
+    function create({ api, fetchPage, loadListing, retryNow, onRefresh, onProgress = () => {}, onActiveTargetChange = () => {},
         isActiveSearch, page, marketplace, searchTerm }) {
+        const keywordSkips = globalThis.productorKeywordSkips;
+        const skippedReview = keywordSkips.createReview();
+        const skippedByKeyword = record => !record.done && keywordSkips.matches(record).length > 0;
         const root = element("section", "prdm-page-range");
         root.hidden = true;
         const heading = element("h2", "prdm-page-range-title", "Page range results");
         const countLabel = element("p", "prdm-page-range-count");
+        skippedReview.element.classList.add("prdm-page-range-count");
         const collection = element("div", "prdm-page-range-controls prdm-page-range-collection");
         const dateLabel = element("span");
         const refreshResults = button("Refresh results");
-        refreshResults.addEventListener("click", () => onRefresh({ from: state.from, to: state.to, keys: state.keys }));
+        refreshResults.addEventListener("click", () => onRefresh({
+            from: state.from, to: state.to, keys: state.keys, skipSponsored: state.skipSponsored, dateCutoff: state.dateCutoff,
+        }));
+        let retryImmediately;
+        retryNow.addEventListener("click", () => retryImmediately?.(true));
         collection.append(dateLabel, refreshResults);
         const saveStatus = element("p", "prdm-page-range-storage-status");
         saveStatus.setAttribute("role", "status");
@@ -132,17 +140,25 @@
         exclusionInput.placeholder = "Comma-separated words or phrases";
         exclusionInput.autocomplete = "off";
         excludeLabel.append(exclusionInput);
+        const resultsDateLabel = element("label", "prdm-page-range-exclusions", "Hide listings added before");
+        const resultsDateInput = element("input");
+        resultsDateInput.type = "date";
+        resultsDateLabel.append(resultsDateInput);
+        const clearResultsDate = button("Clear date filter");
+        clearResultsDate.hidden = true;
+        const showNoBsrLabel = element("label", "prdm-page-range-no-bsr");
+        const showNoBsrInput = element("input");
+        showNoBsrInput.type = "checkbox";
+        showNoBsrLabel.append(showNoBsrInput, "Show listings without BSR");
         const exportControls = element("div", "prdm-page-range-export");
-        const removeNoBsr = button("Remove listings without BSR");
-        removeNoBsr.hidden = true;
         const csvSeparator = element("select");
         csvSeparator.setAttribute("aria-label", "CSV separator");
         csvSeparator.add(new Option("Semicolon (;)", ";"));
         csvSeparator.add(new Option("Comma (,)", ","));
         const exportCsv = button("Export CSV");
         exportCsv.disabled = true;
-        exportControls.append(removeNoBsr, csvSeparator, exportCsv);
-        filters.append(excludeLabel, exportControls);
+        exportControls.append(showNoBsrLabel, csvSeparator, exportCsv);
+        filters.append(excludeLabel, resultsDateLabel, clearResultsDate, exportControls);
         const controlsBySort = new Map();
         const table = element("div", "prdm-page-range-table");
         table.setAttribute("role", "table");
@@ -176,7 +192,7 @@
         detailsHeader.append(detailsTitle, closeDetails);
         details.append(detailsHeader, detailsBody);
         const summary = element("div");
-        root.append(heading, countLabel, collection, saveStatus, errorLog.element, filters, controls, tableWrapper, empty, details, summary);
+        root.append(heading, countLabel, skippedReview.element, collection, saveStatus, errorLog.element, filters, controls, tableWrapper, empty, details, summary);
 
         const imagePreview = element("div", "prdm-range-image-preview");
         imagePreview.id = "productor-range-image-preview";
@@ -255,7 +271,7 @@
         let sorted = [];
         let exclusions = [];
         let exclusionRevision = 0;
-        let savingBsrFilter = false;
+        let resultFilterRevision = 0;
         let sortKey = "original";
         let sortDirection;
         let openRecord;
@@ -414,8 +430,14 @@
             clearTimeout(refreshTimer);
             refreshTimer = undefined;
             const records = [...state.records.values()];
-            const rankedOnly = state.excludeNoBsr || sortKey === "rocket";
-            sorted = records.filter(record => (!rankedOnly || hasRank(record)) &&
+            const skipped = records.filter(skippedByKeyword);
+            skippedReview.update(skipped);
+            const rocketSort = sortKey === "rocket";
+            const rankedOnly = rocketSort || !state.showNoBsr;
+            const dateCutoff = Math.max(state.cutoffTime, Date.parse(state.resultsDateCutoff + "T00:00:00") || 0);
+            const filtered = dateCutoff || exclusions.length;
+            sorted = records.filter(record => !skippedByKeyword(record) && (!rankedOnly || hasRank(record)) &&
+                !globalThis.productorListingBefore(record.data, dateCutoff) &&
                 !exclusions.some(keyword => record.filterTitle.includes(keyword)));
             if (openRecord && !sorted.includes(openRecord)) hideDetails();
             const value = valueForSort[sortKey];
@@ -423,20 +445,23 @@
             const pages = state.from === state.to ? `Amazon page ${state.from}` : `Amazon pages ${state.from}–${state.to}`;
             const count = `${number.format(records.length)} ${records.length === 1 ? "listing" : "listings"}`;
             const shown = number.format(sorted.length);
-            const countPrefix = rankedOnly ? `${shown} ranked of ` : exclusions.length ? `${shown} of ` : "";
+            const countPrefix = rankedOnly ? `${shown} ranked of ` : filtered ? `${shown} of ` : "";
             countLabel.textContent = `${pages} · ${countPrefix}${count}`;
             const timestamp = state.finished ? state.finishedAt : state.startedAt || state.updatedAt;
             const datePrefix = state.finished ? "Collected" : state.startedAt ? "Collection started" : "Last saved";
             dateLabel.textContent = timestamp ? `${datePrefix} ${collectionDate.format(timestamp)}` : "Collection date unavailable";
             refreshResults.hidden = !onRefresh || !state.id || Boolean(state.retry) || (!state.finished && state.nextPage === state.from);
-            removeNoBsr.hidden = !state.finished || Boolean(running) || sortKey === "rocket" ||
-                (!state.excludeNoBsr && records.every(hasRank));
-            removeNoBsr.textContent = state.excludeNoBsr ? "Show listings without BSR" : "Remove listings without BSR";
+            showNoBsrLabel.hidden = rocketSort;
+            showNoBsrInput.checked = state.showNoBsr;
+            showNoBsrInput.disabled = resultsDateInput.disabled = clearResultsDate.disabled = staleRange;
+            if (resultsDateInput.value !== state.resultsDateCutoff) resultsDateInput.value = state.resultsDateCutoff;
+            clearResultsDate.hidden = !resultsDateInput.value;
             exportCsv.disabled = sorted.length === 0;
             table.setAttribute("aria-rowcount", String(sorted.length + 1));
             tableWrapper.hidden = sorted.length === 0;
             empty.hidden = sorted.length > 0;
-            empty.textContent = exclusions.length && records.length ? "No listings match the current filters." : rankedOnly ?
+            empty.textContent = skipped.length && skipped.length === records.length ? "All collected listings were skipped by keyword." :
+                filtered && records.length ? "No listings match the current filters." : rankedOnly ?
                 (state.finished ? "No listings with a BSR in this range." : "Listings appear here as their BSR becomes available.") :
                 "Results appear here as Amazon pages load.";
             canvas.style.height = `${sorted.length * rowHeight}px`;
@@ -472,29 +497,32 @@
             refresh();
         });
 
-        removeNoBsr.addEventListener("click", async () => {
-            const target = state;
-            if (!target?.finished || !isActiveSearch() || removeNoBsr.hidden || removeNoBsr.disabled) return;
-            target.excludeNoBsr = !target.excludeNoBsr;
+        async function saveResultFilters(target, filters) {
+            if (!target.id) return;
+            try {
+                await checkpoint("resultFilters", { id: target.id, ...filters });
+            } catch (error) {
+                if (!isActiveSearch() || state !== target ||
+                    Object.entries(filters).some(([key, value]) => target[key] !== value)) return;
+                saveStatus.textContent = error.stale ? "This saved run changed in another tab. Reload to edit its filters." :
+                    "The results filter is applied in this tab. It could not be saved.";
+                saveStatus.hidden = false;
+            }
+        }
+
+        function changeResultFilters(filters) {
+            if (!state || !isActiveSearch() || staleRange) return;
+            resultFilterRevision += 1;
+            Object.assign(state, filters);
             closeImagePreview();
             viewport.scrollTop = 0;
             refresh();
-            if (!target.id || !target.lease) return;
+            void saveResultFilters(state, filters);
+        }
 
-            savingBsrFilter = true;
-            removeNoBsr.disabled = true;
-            try {
-                await checkpoint("excludeNoBsr", { id: target.id, lease: target.lease, excludeNoBsr: target.excludeNoBsr });
-            } catch (error) {
-                if (!isActiveSearch() || state !== target) return;
-                saveStatus.textContent = error.stale ? "This saved run changed in another tab. Reload to save its BSR filter." :
-                    "The BSR filter is applied in this tab. It could not be saved.";
-                saveStatus.hidden = false;
-            } finally {
-                savingBsrFilter = false;
-                removeNoBsr.disabled = refreshResults.disabled;
-            }
-        });
+        showNoBsrInput.addEventListener("change", () => changeResultFilters({ showNoBsr: showNoBsrInput.checked }));
+        resultsDateInput.addEventListener("change", () => changeResultFilters({ resultsDateCutoff: resultsDateInput.value }));
+        clearResultsDate.addEventListener("click", () => changeResultFilters({ resultsDateCutoff: "" }));
 
         exportCsv.addEventListener("click", () => {
             refresh();
@@ -519,18 +547,18 @@
             if (!refreshTimer) refreshTimer = setTimeout(refresh, 180);
         }
 
-        function rangeSignature(from, to, keys) {
-            return JSON.stringify([from, to, keys]);
+        function rangeSignature(from, to, keys, { skipSponsored = false, dateCutoff = "" } = {}) {
+            return JSON.stringify([from, to, keys, skipSponsored, dateCutoff]);
         }
 
-        function canResume(from, to, keys) {
-            const signature = rangeSignature(from, to, keys);
+        function canResume(from, to, keys, filters = state) {
+            const signature = rangeSignature(from, to, keys, filters);
             return !staleRange && (pendingRefresh === signature || (state?.signature === signature && !state.finished));
         }
 
-        function extensionPlan(from, to, keys) {
+        function extensionPlan(from, to, keys, filters) {
             if (staleRange || !state?.finished || state.retry || !Number.isSafeInteger(to) || to <= state.to ||
-                state.signature !== rangeSignature(from, state.to, keys)) return;
+                state.signature !== rangeSignature(from, state.to, keys, filters)) return;
             if (state.lastPage || state.nextPage === state.to + 1) return { lastPage: state.lastPage };
         }
 
@@ -550,18 +578,20 @@
             }
             const records = [...target.records.values()];
             onProgress({ phase: "listings", completed: records.filter(record => record.done).length,
-                total: records.length, detail: loadedPagesText(target) });
+                total: records.length - records.filter(skippedByKeyword).length, detail: loadedPagesText(target) });
         }
 
         function makeState({ from, to, keys, forceFresh, nextPage = from, lastPage, finished, startedAt, finishedAt, completedThrough,
-            updatedAt, history, estimates, errorCount = 0, summary: savedSummary, excludeNoBsr = false, retry }, settings) {
+            updatedAt, history, estimates, errorCount = 0, summary: savedSummary, showNoBsr = false,
+            skipSponsored = false, dateCutoff = "", resultsDateCutoff = "", retry }, settings) {
             return {
                 from, to, keys, settings, forceFresh, startedAt, updatedAt, finishedAt: finishedAt || (finished ? updatedAt : undefined),
-                signature: rangeSignature(from, to, keys), nextPage, lastPage, finished: Boolean(finished), completedThrough,
+                signature: rangeSignature(from, to, keys, { skipSponsored, dateCutoff }), nextPage, lastPage, finished: Boolean(finished), completedThrough,
                 records: new Map(), pageFingerprints: new Set(),
                 showListingDetails: keys.some(key => key !== "ResearchSummary" && key !== "ResearchSuggestedKeywords"),
                 history: Object.assign(Object.create(null), history), estimates: Object.assign(Object.create(null), estimates),
-                savedSummary, excludeNoBsr, retry, errorCount, errors: [], unsavedErrors: [],
+                savedSummary, showNoBsr, skipSponsored, dateCutoff, resultsDateCutoff,
+                cutoffTime: Date.parse(dateCutoff + "T00:00:00") || 0, retry, errorCount, errors: [], unsavedErrors: [],
             };
         }
 
@@ -672,7 +702,8 @@
 
         async function restoreSummary(recovered, active) {
             if (!recovered.finished || !recovered.savedSummary) return;
-            const products = [...recovered.records.values()].filter(record => record.data).map(record => record.data);
+            const products = [...recovered.records.values()].filter(record => record.data &&
+                !globalThis.productorListingBefore(record.data, recovered.cutoffTime)).map(record => record.data);
             await api.renderExtras({ products, researchSettings: recovered.settings, marketplace, searchTerm, page, summary,
                 loadedPages: recovered.nextPage - recovered.from, active, restoredSummary: recovered.savedSummary });
         }
@@ -700,14 +731,18 @@
         async function extendRange(to, lease, randomCooldowns) {
             const target = state;
             const { id, from, to: previousTo, keys } = target;
+            const filtersAtStart = resultFilterRevision;
             if (id && target.lease) {
                 const saved = await checkpoint("extend", { id, lease, from, previousTo, to, keys, randomCooldowns });
                 savedTo = saved.to;
                 target.lease = target.errorLease = saved.lease;
                 target.updatedAt = saved.updatedAt;
-                target.excludeNoBsr = saved.excludeNoBsr === true;
+                if (filtersAtStart === resultFilterRevision) {
+                    target.showNoBsr = saved.showNoBsr === true;
+                    target.resultsDateCutoff = saved.resultsDateCutoff || "";
+                }
             }
-            Object.assign(target, { to, signature: rangeSignature(from, to, keys), completedThrough: previousTo,
+            Object.assign(target, { to, signature: rangeSignature(from, to, keys, target), completedThrough: previousTo,
                 finished: false, finishedAt: undefined });
         }
 
@@ -738,7 +773,7 @@
                     target.updatedAt = saved.updatedAt;
                 }
                 target.to = to;
-                target.signature = rangeSignature(target.from, to, target.keys);
+                target.signature = rangeSignature(target.from, to, target.keys, target);
                 if (running === controller && isActiveSearch()) {
                     repaintPageProgress?.();
                     refresh();
@@ -755,14 +790,17 @@
         }
 
         function preparePage(result, number, target) {
-            const fingerprint = result.records.map(record => record.asin).join(",");
+            const rawFingerprint = result.records.map(record =>
+                target.skipSponsored && record.isAdvertising ? "*" + record.asin : record.asin).join(",");
+            const onlySponsored = target.skipSponsored && result.records.every(record => record.isAdvertising);
+            const fingerprint = onlySponsored ? "sponsored:" + number + ":" + rawFingerprint : rawFingerprint;
             if (result.selectedPage && result.selectedPage !== number) throw new Error(`Amazon returned page ${result.selectedPage}`);
-            if (!fingerprint) throw new Error("Amazon returned no product listings");
+            if (!rawFingerprint) throw new Error("Amazon returned no product listings");
             if (target.pageFingerprints.has(fingerprint)) throw new Error("Amazon returned the same listings as an earlier page");
             const records = [];
             const seen = new Set();
             for (const record of result.records) {
-                if (target.records.has(record.asin) || seen.has(record.asin)) continue;
+                if ((target.skipSponsored && record.isAdvertising) || target.records.has(record.asin) || seen.has(record.asin)) continue;
                 seen.add(record.asin);
                 record.filterTitle = ` ${normalizedWords(record.title)} `;
                 records.push(record);
@@ -803,19 +841,19 @@
         const resize = new ResizeObserver(queueWindow);
         resize.observe(viewport);
 
-        async function run({ from, to, settings, keys, status, refreshExisting = false, randomCooldowns = false }) {
+        async function run({ from, to, settings, keys, status, filters, refreshExisting = false, randomCooldowns = false }) {
             if (staleRange) return;
-            const signature = rangeSignature(from, to, keys);
+            const signature = rangeSignature(from, to, keys, filters);
             refreshExisting ||= pendingRefresh === signature;
-            const extension = !refreshExisting && extensionPlan(from, to, keys);
+            const extension = !refreshExisting && extensionPlan(from, to, keys, filters);
             if (extension?.lastPage) return;
             pendingRefresh = refreshExisting ? signature : undefined;
             const restart = !extension && (refreshExisting || state?.signature !== signature || state.finished);
             const replacement = refreshExisting ? makeState({ from, to, keys, forceFresh: true, startedAt: Date.now(),
-                excludeNoBsr: state.excludeNoBsr }, settings) : undefined;
+                ...filters, showNoBsr: state.showNoBsr, resultsDateCutoff: state.resultsDateCutoff }, settings) : undefined;
             if (restart && !replacement) {
                 resetView();
-                state = makeState({ from, to, keys, startedAt: Date.now() }, settings);
+                state = makeState({ from, to, keys, ...filters, startedAt: Date.now() }, settings);
                 saveStatus.hidden = true;
                 showErrorLog();
             }
@@ -842,15 +880,20 @@
                     status.textContent = `${retry.context} · Retry ${retry.failures} of 2 in ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
                     return seconds;
                 }
-                if (!countdown()) return;
-                await new Promise(resolve => {
+                if (!countdown()) return false;
+                return new Promise(resolve => {
                     const timer = setInterval(() => { if (!active() || !countdown()) finish(); }, 500);
-                    function finish() {
+                    const onAbort = () => finish();
+                    function finish(manual = false) {
                         clearInterval(timer);
-                        signal.removeEventListener("abort", finish);
-                        resolve();
+                        signal.removeEventListener("abort", onAbort);
+                        retryImmediately = undefined;
+                        retryNow.hidden = true;
+                        resolve(manual);
                     }
-                    signal.addEventListener("abort", finish, { once: true });
+                    retryImmediately = finish;
+                    retryNow.hidden = false;
+                    signal.addEventListener("abort", onAbort, { once: true });
                     if (!active()) finish();
                 });
             }
@@ -878,7 +921,10 @@
                 return retry;
             }
 
-            async function requestWithRecovery(kind, item, context, request) {
+            const skippedRequest = Symbol("skipped listing");
+            const collectedSinceMetrics = new Set();
+
+            async function requestWithRecovery(kind, item, context, request, shouldSkip = () => false) {
                 let retry = state.retry;
                 if (retry && (retry.kind !== kind || retry.item !== item)) throw new Error("Saved retry does not match the pending request");
                 if (retry?.paused) {
@@ -888,17 +934,20 @@
                 let initialError;
                 if (retry?.inFlight) initialError = new Error("The retry was interrupted before its result was saved");
                 while (active()) {
+                    let manualRetry = false;
                     if (retry && !initialError) {
-                        await waitForRetry(retry);
+                        manualRetry = await waitForRetry(retry);
                         if (!active()) return;
+                        if (shouldSkip()) return skippedRequest;
                         retry = state.retry = { ...retry, inFlight: true };
                         await save("retryState", { retry }, context);
                     }
                     if (!active()) return;
+                    if (shouldSkip()) return skippedRequest;
                     try {
                         if (initialError) throw initialError;
                         if (retry) status.textContent = `Retrying ${context}…`;
-                        return await request();
+                        return await request(manualRetry);
                     } catch (error) {
                         if (!active() || error.stale) throw error;
                         initialError = undefined;
@@ -921,8 +970,8 @@
                     }
                     showPageProgress(state, () => `Loading ${pageLabel()}`);
                     try {
-                        const page = await requestWithRecovery("page", sourcePage, `Amazon page ${sourcePage}`, async () =>
-                            preparePage(await fetchPage(sourcePage, signal, state.forceFresh), sourcePage, state));
+                        const page = await requestWithRecovery("page", sourcePage, `Amazon page ${sourcePage}`, async manualRetry =>
+                            preparePage(await fetchPage(sourcePage, signal, manualRetry || state.forceFresh), sourcePage, state));
                         if (!active() || !page) return false;
                         await save("page", page, `Amazon page ${sourcePage}`);
                         if (!active()) return false;
@@ -944,15 +993,23 @@
 
             async function collectListings(records) {
                 if (!records.length) return true;
-                const pending = records.filter(record => !record.done);
-                let listingsProcessed = records.length - pending.length;
+                const skippedRecords = () => new Set(records.filter(skippedByKeyword));
+                let skipped = skippedRecords();
+                const pending = records.filter(record => !record.done && !skipped.has(record));
+                let listingsProcessed = records.filter(record => record.done).length;
+                let revision = keywordSkips.revision;
                 const detail = loadedPagesText(state);
                 function showListingProgress() {
-                    onProgress({ phase: "listings", completed: listingsProcessed, total: records.length, detail });
+                    if (revision !== keywordSkips.revision) {
+                        revision = keywordSkips.revision;
+                        skipped = skippedRecords();
+                    }
+                    onProgress({ phase: "listings", completed: listingsProcessed, total: records.length - skipped.size, detail });
                 }
                 showListingProgress();
                 const contextFor = record => `ASIN ${record.asin} · Amazon page ${record.sourcePage}`;
-                const fetchListing = (record, retrying) => loadListing(record, keys, signal, retrying || state.forceFresh);
+                const fetchListing = (record, retrying, manualRetry = false) =>
+                    loadListing(record, keys, signal, retrying || state.forceFresh, manualRetry, state.cutoffTime);
 
                 async function storeListing(record, data) {
                     if (!active()) return;
@@ -960,6 +1017,8 @@
                     if (!active()) return;
                     record.data = data;
                     record.done = true;
+                    skipped.delete(record);
+                    collectedSinceMetrics.add(record.asin);
                     listingsProcessed += 1;
                     showListingProgress();
                     if (openRecord === record) showDetails(record);
@@ -967,11 +1026,11 @@
                 }
 
                 let work = pending;
-                while (work.length && active()) {
+                while ((work.length || state.retry?.kind === "listing") && active()) {
                     const failures = new Map();
                     if (!state.retry) {
                         await Promise.race([api.runQueue(work.map(record => async () => {
-                            if (!active() || failures.size) return;
+                            if (!active() || failures.size || skippedByKeyword(record)) return;
                             let data;
                             try {
                                 data = await fetchListing(record, false);
@@ -1005,25 +1064,28 @@
                                 const retry = await recordFailure("listing", record.asin, context, error, 1, at);
                                 if (!retry || retry.paused) return false;
                             }
-                            const data = await requestWithRecovery("listing", record.asin, context, () => fetchListing(record, true));
+                            const data = await requestWithRecovery("listing", record.asin, context,
+                                manualRetry => fetchListing(record, true, manualRetry), () => skippedByKeyword(record));
                             if (!active() || !data) return false;
-                            await storeListing(record, data);
+                            if (data === skippedRequest) await save("retryState", { retry: null }, context);
+                            else await storeListing(record, data);
                             state.retry = undefined;
                             status.textContent = "";
                         }
                         onActiveTargetChange();
                     }
-                    work = work.filter(record => !record.done);
+                    work = records.filter(record => !record.done && !skippedByKeyword(record));
                 }
                 return active();
             }
 
             async function collectExtras(records, metricsThrough) {
                 if (!keys.length || !records.length) return true;
-                const completed = records.filter(record => record.data);
+                const completed = records.filter(record => record.data &&
+                    !globalThis.productorListingBefore(record.data, state.cutoffTime));
                 const products = completed.map(record => record.data);
                 const metricsProducts = metricsThrough == null ? products : completed
-                    .filter(record => record.sourcePage > metricsThrough).map(record => record.data);
+                    .filter(record => record.sourcePage > metricsThrough || collectedSinceMetrics.has(record.asin)).map(record => record.data);
                 let failedExtras = false;
                 async function applyMetrics(type, data) {
                     if (!active()) return;
@@ -1092,18 +1154,29 @@
                         const id = crypto.randomUUID();
                         const exclusionText = exclusionInput.value;
                         const writing = replacement || state;
+                        const filtersAtStart = resultFilterRevision;
+                        writing.showNoBsr = state.showNoBsr;
+                        writing.resultsDateCutoff = state.resultsDateCutoff;
                         const saved = await checkpoint("start", { id, lease, expectedId: savedId, expectedTo: savedTo,
                             expectedLease: replacement ? state.lease : undefined,
                             plan: { from, to, keys, forceFresh: refreshExisting, exclusionText, randomCooldowns,
-                                excludeNoBsr: writing.excludeNoBsr }, firstPage });
+                                ...filters, showNoBsr: writing.showNoBsr, resultsDateCutoff: writing.resultsDateCutoff }, firstPage });
                         savedId = id;
                         savedTo = to;
                         writing.id = id;
                         writing.lease = writing.errorLease = lease;
                         writing.startedAt = saved?.startedAt || writing.startedAt;
                         if (exclusionInput.value !== exclusionText) saveExclusions(id, exclusionInput.value);
+                        if (filtersAtStart !== resultFilterRevision) {
+                            writing.showNoBsr = state.showNoBsr;
+                            writing.resultsDateCutoff = state.resultsDateCutoff;
+                            void saveResultFilters(writing, {
+                                showNoBsr: writing.showNoBsr, resultsDateCutoff: writing.resultsDateCutoff,
+                            });
+                        }
                     } else if (state.id && state.lease) {
                         const revision = exclusionRevision;
+                        const filtersAtStart = resultFilterRevision;
                         const saved = await checkpoint("claim", { id: state.id, lease, expectedLease: state.lease, expectedTo: to, randomCooldowns });
                         state.errorLease = saved.lease;
                         const recovered = await readState(saved, settings, active);
@@ -1111,6 +1184,10 @@
                         if (state.unsavedErrors.length) {
                             recovered.unsavedErrors.push(...state.unsavedErrors);
                             recovered.errors.push(...state.unsavedErrors);
+                        }
+                        if (filtersAtStart !== resultFilterRevision) {
+                            recovered.showNoBsr = state.showNoBsr;
+                            recovered.resultsDateCutoff = state.resultsDateCutoff;
                         }
                         resetView();
                         state = recovered;
@@ -1181,14 +1258,17 @@
                     pageProgressTarget = undefined;
                     repaintPageProgress = undefined;
                     records = [...state.records.values()];
+                    const keywordRevision = keywordSkips.revision;
                     if (!await collectListings(records)) return;
                     await waitForTargetWrite();
                     if (!active()) return;
                     if (hasMorePages()) continue;
+                    if (keywordRevision !== keywordSkips.revision) continue;
                     if (!await collectExtras(records, metricsThrough)) return;
                     metricsThrough = state.nextPage - 1;
+                    collectedSinceMetrics.clear();
                     await waitForTargetWrite();
-                    if (!hasMorePages()) break;
+                    if (!hasMorePages() && keywordRevision === keywordSkips.revision) break;
                 }
                 if (!active()) return;
                 allowActiveExtension = false;
@@ -1197,7 +1277,8 @@
                 if (!isActiveSearch()) return;
                 state.finished = true;
                 onProgress({ phase: "complete" });
-                const loadedMessage = `${loadedPagesText(state)}. ${number.format(records.length)} ${records.length === 1 ? "listing" : "listings"} processed.`;
+                const checked = records.filter(record => record.done).length;
+                const loadedMessage = `${loadedPagesText(state)}. ${number.format(checked)} ${checked === 1 ? "listing" : "listings"} processed.`;
                 if (state.lastPage) status.textContent = `Amazon results ended on page ${state.lastPage}. ${loadedMessage}`;
                 else status.textContent = `${loadedMessage} Increase To page to extend this run.`;
             } catch (error) {
@@ -1243,6 +1324,9 @@
             activeTarget,
             extendActive,
             isStale() { return staleRange; },
+            keywordsChanged() {
+                if (state) refresh();
+            },
             async restore(researchSettings) {
                 try {
                     const saved = await checkpoint("read");
@@ -1260,7 +1344,8 @@
                     if (!recovered.finished && isActiveSearch()) reportSavedProgress(recovered);
                     return { id: saved.id, from: saved.from, to: saved.to, keys: saved.keys, finished: saved.finished && !saved.retry,
                         autoRetry: saved.autoRetry, retry: saved.retry,
-                        lastPage: saved.lastPage, randomCooldowns: saved.randomCooldowns };
+                        lastPage: saved.lastPage, randomCooldowns: saved.randomCooldowns,
+                        skipSponsored: recovered.skipSponsored, dateCutoff: recovered.dateCutoff };
                 } catch (error) {
                     if (isActiveSearch() && !error.stale) showStorageUnavailable();
                 }
@@ -1293,7 +1378,7 @@
             setVisible(visible, blocked) {
                 root.hidden = !visible || !state;
                 refreshResults.disabled = Boolean(blocked || staleRange);
-                removeNoBsr.disabled = refreshResults.disabled || savingBsrFilter;
+                showNoBsrInput.disabled = resultsDateInput.disabled = clearResultsDate.disabled = staleRange;
                 if (!root.hidden) queueWindow();
                 else closeImagePreview();
                 return !root.hidden;

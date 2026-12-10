@@ -111,6 +111,7 @@ summary { cursor: pointer; color: var(--blue-dark); font-size: .875rem; font-wei
 #message { margin-bottom: 1rem; padding: .7rem .85rem; border: 1px solid var(--border-input); background: var(--surface); border-radius: 8px; }
 #saved { color: var(--muted); font-size: .9rem; }
 #saved .entry { color: var(--ink); }
+#saved .actions { margin: 0; flex-wrap: nowrap; }
 
 .price-filter { margin-top: .65rem; padding-top: .65rem; border-top: 1px solid var(--line); }
 .price-filter > label { font-weight: 650; }
@@ -212,8 +213,11 @@ tbody tr:hover { background: #f7faff; }
 }
 .product-thumb img { width: 100%; height: 100%; object-fit: contain; }
 .thumb-missing { color: var(--muted); font-size: .7rem; }
-#image-preview { max-width: min(640px, 90vw); max-height: 90vh; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--ink); }
-#image-preview::backdrop { background: #0d234b8c; }
+#image-preview, #search-review { max-width: min(640px, 90vw); max-height: 90vh; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--ink); }
+#image-preview::backdrop, #search-review::backdrop { background: #0d234b8c; }
+#search-review-urls { max-height: 45vh; overflow: auto; overflow-wrap: anywhere; padding-inline-start: 1.5rem; }
+#search-review-urls li + li { margin-top: .65rem; }
+#search-review .actions { justify-content: flex-end; }
 #image-preview form { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: .75rem; }
 #image-preview h2 { margin: 0; }
 #preview-image { display: block; width: min(540px, 75vw); max-height: 70vh; object-fit: contain; background: var(--surface); }

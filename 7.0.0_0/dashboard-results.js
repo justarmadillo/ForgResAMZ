@@ -10,6 +10,7 @@
     const keyword = $("result-keyword");
 
     let active;
+    let skipped = new Set();
     let page = 0;
     let filtered = [];
     let fallbackImage;
@@ -153,7 +154,7 @@
     }
 
     function refresh() {
-        const rows = active ? Object.values(active.products) : [];
+        const rows = active ? Object.values(active.products).filter(product => !skipped.has(product.asin)) : [];
         filtered = sortedRows(rows);
         const count = number.format(rows.length);
         $("count").textContent = !active ? "" : filtered.length === rows.length ? count :
@@ -161,13 +162,15 @@
         form.hidden = $("results-actions").hidden = !rows.length;
         $("export-results").disabled = !filtered.length;
         $("empty").hidden = Boolean(filtered.length);
-        $("empty").textContent = rows.length ? "No products match the result filters." : active ?
+        $("empty").textContent = rows.length ? "No products match the result filters." :
+            skipped.size ? "All collected listings were skipped by keyword." : active ?
             "No products collected yet." : "Start a run or select a saved run to see products.";
         $("results").hidden = !filtered.length;
         showPage();
     }
 
-    function render(run) {
+    function render(run, skippedAsins = new Set()) {
+        skipped = skippedAsins;
         if (active?.id !== run?.id) {
             page = 0;
             keyword.replaceChildren(new Option("All keywords", ""));

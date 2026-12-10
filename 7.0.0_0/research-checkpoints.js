@@ -160,10 +160,12 @@
             pages.delete(rows);
             listings.delete(rows);
             errors.delete(rows);
-            const { from, to, keys, forceFresh, exclusionText = "", excludeNoBsr, randomCooldowns } = message.plan;
+            const { from, to, keys, forceFresh, exclusionText = "", showNoBsr, randomCooldowns,
+                skipSponsored = false, dateCutoff = "", resultsDateCutoff = "" } = message.plan;
             const startedAt = Date.now();
             result = { key, id, lease, activeTab: tabId, from, to, keys, forceFresh, exclusionText, randomCooldowns: randomCooldowns === true,
-                excludeNoBsr: excludeNoBsr === true, nextPage: from, finished: false, startedAt, updatedAt: startedAt, errorCount: 0 };
+                skipSponsored, dateCutoff, resultsDateCutoff, showNoBsr: showNoBsr === true,
+                nextPage: from, finished: false, startedAt, updatedAt: startedAt, errorCount: 0 };
             if (message.firstPage?.number === from) savePage(pages, result, message.firstPage);
             runs.put(result);
         } else if (run?.id !== id || !run) {
@@ -189,6 +191,11 @@
             result = true;
         } else if (operation === "exclusions" && typeof message.text === "string") {
             run.exclusionText = message.text;
+            runs.put(run);
+        } else if (operation === "resultFilters") {
+            const { showNoBsr, resultsDateCutoff } = message;
+            if (typeof showNoBsr === "boolean") run.showNoBsr = showNoBsr;
+            if (typeof resultsDateCutoff === "string") run.resultsDateCutoff = resultsDateCutoff;
             runs.put(run);
         } else if (operation === "extend") {
             const { from, previousTo, to, keys, randomCooldowns } = message;
@@ -241,10 +248,6 @@
         } else if (operation === "suspendRetry") {
             delete run.activeTab;
             if (run.retry) run.retry.manual = true;
-            runs.put(run);
-        } else if (operation === "excludeNoBsr") {
-            if (!run.finished || typeof message.excludeNoBsr !== "boolean") return { stale: true };
-            run.excludeNoBsr = message.excludeNoBsr;
             runs.put(run);
         } else if (operation === "extendActive") {
             const { previousTo, to } = message;

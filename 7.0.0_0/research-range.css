@@ -3,6 +3,7 @@
 .prdm-page-range-inputs[hidden],
 .prdm-page-range-inputs [hidden],
 .prdm-page-range-clear[hidden],
+.prdm-research-action[hidden],
 .prdm-research-progress[hidden],
 .prdm-research-progress [hidden],
 .prdm-range-image-preview[hidden],
@@ -162,6 +163,12 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 6px;
+}
+
+.prdm-page-range-no-bsr {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
 }
 
 .prdm-page-range-export select {
