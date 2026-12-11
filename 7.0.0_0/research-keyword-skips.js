@@ -49,7 +49,7 @@
     let revision = 0;
     let loaded = false;
     let loading;
-    let titles = new WeakMap();
+    const listings = new WeakMap();
     const subscribers = new Set();
     const noMatches = Object.freeze([]);
 
@@ -66,7 +66,6 @@
                 byFirstWord.get(tokens[0]).push({ term, tokens });
             }
         }
-        titles = new WeakMap();
         loaded = true;
         revision++;
         for (const listener of subscribers) listener();
@@ -84,12 +83,29 @@
         return loading;
     }
 
-    function matches(record) {
-        if (!terms.length || !record?.title || record.title === record.asin) return noMatches;
-        const cached = titles.get(record);
-        if (cached?.title === record.title) return cached.matches;
-        const tokens = words(record.title);
-        const found = new Set();
+    function listingText(record) {
+        let cached = listings.get(record);
+        if (!cached || cached.title !== record.title || cached.brand !== record.brand) {
+            const title = record.title === record.asin ? "" : record.title;
+            cached = { title: record.title, brand: record.brand, fields: [title, record.brand].filter(Boolean).map(words) };
+            listings.set(record, cached);
+        }
+        return cached;
+    }
+
+    function exclusionTerms(text) {
+        return [...new Set(text.split(",").map(phrase).filter(Boolean))].map(term => ` ${term} `);
+    }
+
+    function isExcluded(record, exclusions) {
+        if (!exclusions.length) return false;
+        const cached = listingText(record);
+        // Keep phrases within one field, even when the title ends where a brand starts.
+        cached.phrases ??= cached.fields.map(tokens => ` ${tokens.join(" ")} `);
+        return cached.phrases.some(field => exclusions.some(term => field.includes(term)));
+    }
+
+    function matchWords(tokens, found) {
         for (let start = 0; start < tokens.length; start++) {
             for (const { term, tokens: rule } of [...singles, ...(byFirstWord.get(tokens[start]) || [])]) {
                 if (rule.every((word, offset) => {
@@ -99,9 +115,17 @@
                 })) found.add(term);
             }
         }
-        const result = found.size ? [...found] : noMatches;
-        titles.set(record, { title: record.title, matches: result });
-        return result;
+    }
+
+    function matches(record) {
+        if (!terms.length || !record) return noMatches;
+        const cached = listingText(record);
+        if (cached.revision === revision) return cached.matches;
+        const found = new Set();
+        for (const tokens of cached.fields) matchWords(tokens, found);
+        cached.revision = revision;
+        cached.matches = found.size ? [...found] : noMatches;
+        return cached.matches;
     }
 
     function subscribe(listener) {
@@ -115,7 +139,7 @@
         const summary = document.createElement("summary");
         summary.textContent = "Skip listings by keyword";
         const label = document.createElement("label");
-        label.textContent = "Words or phrases, one per line";
+        label.textContent = "Words or phrases in the title or brand, one per line";
         const input = document.createElement("textarea");
         input.rows = 4;
         input.disabled = true;
@@ -178,7 +202,7 @@
             if (!element.open) return;
             results.replaceChildren(...records.slice(0, limit).map(record => {
                 const item = document.createElement("li");
-                item.textContent = `${record.title} · Matched ${matches(record).join(", ")}`;
+                item.textContent = `${globalThis.productorSearchPage.productLabel(record)} · Matched ${matches(record).join(", ")}`;
                 return item;
             }));
             more.hidden = limit >= records.length;
@@ -198,5 +222,6 @@
         };
     }
 
-    globalThis.productorKeywordSkips = { ready, matches, subscribe, createEditor, createReview, get revision() { return revision; } };
+    globalThis.productorKeywordSkips = { ready, matches, exclusionTerms, isExcluded, subscribe, createEditor, createReview,
+        get revision() { return revision; } };
 })();

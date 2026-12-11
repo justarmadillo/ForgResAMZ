@@ -110,7 +110,7 @@
                 </div>
                 <form id="result-filters" hidden>
                     <div class="result-filter-grid">
-                        <label>Find title or ASIN <input id="find-product" type="search" placeholder="Search these results"></label>
+                        <label>Find title, brand or ASIN <input id="find-product" type="search" placeholder="Search these results"></label>
                         <label>Matched keyword <select id="result-keyword"><option value="">All keywords</option></select></label>
                         <label>Sort by <select id="result-sort">
                             <option value="">Collection order</option>
@@ -121,7 +121,7 @@
                         </select></label>
                     </div>
                     <div class="result-filter-grid">
-                        <label>Exclude keywords <input id="exclude-words" type="search" placeholder="Comma-separated words or phrases"></label>
+                        <label>Exclude keywords in title or brand <input id="exclude-words" type="search" placeholder="Comma-separated words or phrases"></label>
                         <label>Hide listings added before <input id="result-date" type="date"></label>
                         <label>Minimum bought in past month <input id="min-bought" type="number" min="0" step="1" placeholder="Any"></label>
                     </div>
@@ -166,6 +166,18 @@
     <form method="dialog" class="actions">
         <button value="cancel" autofocus>Back</button>
         <button id="confirm-search" value="start" class="primary-button">Start search</button>
+    </form>
+</dialog>
+<dialog id="rename-run" aria-labelledby="rename-run-title" aria-describedby="rename-run-help">
+    <h2 id="rename-run-title">Rename saved run</h2>
+    <form method="dialog">
+        <label for="run-name">Run name</label>
+        <input id="run-name" type="text" maxlength="100" autofocus>
+        <p id="rename-run-help" class="muted">Leave blank to use the search keywords.</p>
+        <div class="actions">
+            <button value="save" class="primary-button">Save name</button>
+            <button value="cancel">Cancel</button>
+        </div>
     </form>
 </dialog>
 <dialog id="delete-run" aria-labelledby="delete-run-title" aria-describedby="delete-run-help">

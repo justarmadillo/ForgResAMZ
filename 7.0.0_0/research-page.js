@@ -1,5 +1,6 @@
 (() => {
     const cardSelector = '.s-result-item[data-asin][data-component-type="s-search-result"], .s-result-item[data-asin].s-result-card-for-container';
+    const titleHeading = 'h2:not(.s-line-clamp-1, [data-cy="brand-recipe"] h2)';
     const purchaseBadges = [
         /^(.+) bought in (?:the )?past month$/i,
         /^(.+) mal im letzten monat gekauft$/i,
@@ -75,7 +76,43 @@
     }
 
     function listingTitle(card, asin, image = card.querySelector("img.s-image")) {
-        return card.querySelector("h2")?.textContent.trim() || image?.alt.trim() || asin;
+        const titleArea = card.querySelector('[data-cy="title-recipe"]') || card;
+        const linkedTitle = titleArea.querySelector(`a[href] > ${titleHeading}[aria-label], ${titleHeading}[aria-label] a[href]`) ||
+            titleArea.querySelector(`a[href] > ${titleHeading}, ${titleHeading} a[href]`);
+        const heading = linkedTitle?.closest("h2") ||
+            titleArea.querySelector(`${titleHeading}:is([aria-label], .a-text-normal)`);
+        const title = heading?.getAttribute("aria-label")?.trim() || linkedTitle?.textContent.trim() || heading?.textContent.trim();
+        if (title) return title;
+        if (image?.alt?.trim()) return image.alt.trim();
+
+        // Older cards can have a plain title heading. Modern cards also use headings for brands.
+        if (titleArea === card) {
+            const headings = card.querySelectorAll(titleHeading);
+            if (headings.length === 1) return headings[0].textContent.trim() || asin;
+        }
+        return asin;
+    }
+
+    function listingBrand(card, title, image = card.querySelector("img.s-image")) {
+        const label = card.querySelector('[data-cy="brand-recipe"]') ||
+            card.querySelector('[data-cy="title-recipe"] h2.s-line-clamp-1, .a-row.a-color-secondary h2.s-line-clamp-1');
+        if (label && label.closest(cardSelector) === card) {
+            const brand = globalThis.productorBrandName(label.textContent);
+            if (brand && brand !== title) return brand;
+        }
+
+        // Some cards omit the brand heading but repeat the brand before the full title
+        // in the image description and at the start of the product URL.
+        const alt = image?.alt?.trim().split(" | ", 1)[0];
+        if (!alt?.endsWith(" " + title)) return "";
+        const prefix = alt.slice(0, -title.length - 1);
+        const href = card.querySelector('[data-cy="title-recipe"] a[href*="/dp/"]')?.getAttribute("href");
+        const slug = href?.split("/dp/", 1)[0].split("/").at(-1);
+        return /^[\p{L}\p{N}]+$/u.test(prefix) && slug?.toLowerCase().startsWith(prefix.toLowerCase() + "-") ? prefix : "";
+    }
+
+    function productLabel({ title, brand }) {
+        return brand ? `${title} · ${brand}` : title;
     }
 
     function parseSearchPage(html, searchUrl, sourcePage) {
@@ -94,8 +131,9 @@
             if (!/^[A-Z0-9]{10}$/.test(asin || "") || link?.getAttribute("href")?.includes("primevideo.")) continue;
             const thumb = card.querySelector('img.s-image[data-image-latency="s-product-image"]') || card.querySelector("img.s-image");
             const title = listingTitle(card, asin, thumb);
+            const brand = listingBrand(card, title, thumb);
             const isAdvertising = isSponsored(card);
-            records.push({ asin, title, ...listingImages(thumb), sourcePage, position, isAdvertising, purchases: pastMonthPurchases(card),
+            records.push({ asin, title, brand, ...listingImages(thumb), sourcePage, position, isAdvertising, purchases: pastMonthPurchases(card),
                 priceCents: isUS ? searchPriceCents(card) : null, url: new URL(`/dp/${asin}/`, searchUrl).href });
         }
         const selectedPage = Number(template.content.querySelector(".s-pagination-selected")?.textContent.trim());
@@ -105,5 +143,6 @@
         return { records, selectedPage, last, noResults };
     }
 
-    globalThis.productorSearchPage = { cardSelector, pastMonthPurchases, parseSearchPage, isSponsored, amazonImageUrl, listingTitle };
+    globalThis.productorSearchPage = { cardSelector, pastMonthPurchases, parseSearchPage, isSponsored, amazonImageUrl,
+        listingTitle, listingBrand, productLabel };
 })();

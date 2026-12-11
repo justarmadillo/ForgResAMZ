@@ -8,6 +8,7 @@
     const previewImage = $("preview-image");
     const sort = $("result-sort");
     const keyword = $("result-keyword");
+    const { exclusionTerms, isExcluded } = globalThis.productorKeywordSkips;
 
     let active;
     let skipped = new Set();
@@ -21,13 +22,9 @@
         return element;
     }
 
-    function normalize(value) {
-        return value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}\p{M}]+/gu)?.join(" ") || "";
-    }
-
     function sortedRows(rows) {
         const query = $("find-product").value.normalize("NFKC").trim().toLowerCase();
-        const excludes = $("exclude-words").value.split(",").map(normalize).filter(Boolean);
+        const excludes = exclusionTerms($("exclude-words").value);
         const cutoff = Date.parse($("result-date").value + "T00:00:00") || 0;
         const minimum = $("min-bought").valueAsNumber;
         const ranked = $("hide-unranked").checked || sort.value === "rocket";
@@ -44,8 +41,9 @@
             if (Number.isFinite(minimum) && (product.purchases?.count == null || product.purchases.count < minimum)) return false;
             if (globalThis.productorListingBefore(product.details, cutoff)) return false;
             if (query && !product.title.normalize("NFKC").toLowerCase().includes(query) &&
+                !product.brand?.normalize("NFKC").toLowerCase().includes(query) &&
                 !product.asin.toLowerCase().includes(query)) return false;
-            return !excludes.length || !excludes.some(term => (" " + normalize(product.title) + " ").includes(" " + term + " "));
+            return !isExcluded(product, excludes);
         });
         const sortValue = {
             rank: product => product.details?.rank || null,
@@ -66,7 +64,7 @@
 
     function showPreview(product, thumbnail) {
         fallbackImage = thumbnail;
-        $("preview-title").textContent = product.title;
+        $("preview-title").textContent = globalThis.productorSearchPage.productLabel(product);
         $("preview-error").hidden = true;
         previewImage.hidden = false;
         previewImage.alt = product.title;
@@ -119,7 +117,9 @@
         link.rel = "noopener noreferrer";
         const asin = text("span", product.asin + (product.isAdvertising === true ? " · Sponsored" : ""));
         asin.className = "product-meta";
-        label.append(link, asin);
+        const brand = text("span", product.brand || (product.details?.brandChecked ? "Brand unavailable" : "Brand not collected"));
+        brand.className = "product-meta";
+        label.append(link, brand, asin);
         content.append(label);
         cell.append(content);
         return cell;
@@ -188,10 +188,10 @@
     }
 
     $("export-results").onclick = () => {
-        const lines = [["Title", "ASIN", "Amazon URL", "Price (USD)", "BSR", "Date added", "Bought in past month", "Matched keywords"]];
+        const lines = [["Title", "Brand", "ASIN", "Amazon URL", "Price (USD)", "BSR", "Date added", "Bought in past month", "Matched keywords"]];
         for (const product of filtered) {
             const price = Number.isSafeInteger(product.priceCents) ? (product.priceCents / 100).toFixed(2) : "";
-            lines.push([product.title, product.asin, product.url, price, product.details?.rank || "",
+            lines.push([product.title, product.brand, product.asin, product.url, price, product.details?.rank || "",
                 product.details?.publishedDate, product.purchases?.display, product.keywords.join(", ")]);
         }
         const csv = lines.map(row => row.map(csvCell).join(",")).join("\r\n");

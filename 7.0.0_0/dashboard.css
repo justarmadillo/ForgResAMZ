@@ -110,8 +110,9 @@ summary { cursor: pointer; color: var(--blue-dark); font-size: .875rem; font-wei
 #filter-list:not(:empty) { margin-top: .8rem; }
 #message { margin-bottom: 1rem; padding: .7rem .85rem; border: 1px solid var(--border-input); background: var(--surface); border-radius: 8px; }
 #saved { color: var(--muted); font-size: .9rem; }
-#saved .entry { color: var(--ink); }
-#saved .actions { margin: 0; flex-wrap: nowrap; }
+#saved .entry { color: var(--ink); align-items: flex-start; }
+#saved .entry > span { flex: 1 1 8rem; min-width: 0; }
+#saved .actions { margin: 0; gap: .35rem; justify-content: flex-end; }
 
 .price-filter { margin-top: .65rem; padding-top: .65rem; border-top: 1px solid var(--line); }
 .price-filter > label { font-weight: 650; }
@@ -152,7 +153,7 @@ summary { cursor: pointer; color: var(--blue-dark); font-size: .875rem; font-wei
     cursor: ew-resize;
 }
 
-.section-heading h2 { margin: 0; }
+.section-heading h2 { margin: 0; overflow-wrap: anywhere; }
 .run-state {
     border-radius: 1rem;
     background: #f1f4f9;
@@ -213,8 +214,10 @@ tbody tr:hover { background: #f7faff; }
 }
 .product-thumb img { width: 100%; height: 100%; object-fit: contain; }
 .thumb-missing { color: var(--muted); font-size: .7rem; }
-#image-preview, #search-review { max-width: min(640px, 90vw); max-height: 90vh; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--ink); }
-#image-preview::backdrop, #search-review::backdrop { background: #0d234b8c; }
+#image-preview, #search-review, #rename-run { max-width: min(640px, 90vw); max-height: 90vh; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--ink); }
+#image-preview::backdrop, #search-review::backdrop, #rename-run::backdrop { background: #0d234b8c; }
+#rename-run { width: min(380px, 90vw); }
+#rename-run .actions { justify-content: flex-end; }
 #search-review-urls { max-height: 45vh; overflow: auto; overflow-wrap: anywhere; padding-inline-start: 1.5rem; }
 #search-review-urls li + li { margin-top: .65rem; }
 #search-review .actions { justify-content: flex-end; }

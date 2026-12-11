@@ -44,6 +44,7 @@
 
     const listingColumns = [
         ["Title", row => row.title],
+        ["Brand", row => row.brand],
         ["ASIN", row => row.asin],
         ["Amazon URL", row => row.url],
         ["BSR", row => row.data?.rank || ""],
@@ -57,8 +58,18 @@
         ["ResearchLongTailKeywords", "Long-tail keywords", row => row.data?.longTailKeywords?.join(", ")],
     ];
 
-    function normalizedWords(value) {
-        return value.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}\p{M}]+/gu)?.join(" ") || "";
+    function applyListing(record, data) {
+        record.data = data;
+        record.done = true;
+        record.brand = globalThis.productorBrandName(data?.brand) || record.brand;
+    }
+
+    function mergePageRecords(target, records) {
+        for (const record of records) {
+            const existing = target.records.get(record.asin);
+            if (existing) existing.brand ||= record.brand;
+            else target.records.set(record.asin, record);
+        }
     }
 
     function csvCell(value) {
@@ -134,7 +145,7 @@
         const errorLog = globalThis.productorErrorLog.create({ onDelete: deleteError });
         const controls = element("div", "prdm-page-range-controls");
         const filters = element("div", "prdm-page-range-controls prdm-page-range-filters");
-        const excludeLabel = element("label", "prdm-page-range-exclusions", "Exclude keywords");
+        const excludeLabel = element("label", "prdm-page-range-exclusions", "Exclude keywords in title or brand");
         const exclusionInput = element("input");
         exclusionInput.type = "search";
         exclusionInput.placeholder = "Comma-separated words or phrases";
@@ -296,7 +307,7 @@
         function showDetails(record, focus = false) {
             openRecord = record;
             details.hidden = false;
-            detailsTitle.textContent = record.title;
+            detailsTitle.textContent = globalThis.productorSearchPage.productLabel(record);
             if (!record.done) {
                 detailsBody.textContent = "Loading selected details…";
             } else {
@@ -359,13 +370,16 @@
             link.target = "_blank";
             link.rel = "noopener noreferrer";
             link.title = record.title;
-            name.append(link);
+            const meta = element("div", "prdm-page-range-meta");
+            const brand = element("span", "prdm-page-range-brand");
+            meta.append(brand);
+            name.append(link, meta);
             let detailButton;
             if (state.showListingDetails) {
                 detailButton = button("Details", "prdm-page-range-detail-button");
                 detailButton.setAttribute("aria-label", `Details for ${record.title}`);
                 detailButton.addEventListener("click", () => showDetails(record, true));
-                name.append(detailButton);
+                meta.append(detailButton);
             }
             product.append(image, name);
             const rank = element("span", "prdm-page-range-value");
@@ -375,7 +389,7 @@
             const sourcePage = element("span", "prdm-page-range-value", String(record.sourcePage));
             for (const cell of [product, rank, date, bought, sourcePage]) cell.setAttribute("role", "cell");
             row.append(product, rank, date, bought, sourcePage);
-            return { row, rank, date, detailButton };
+            return { row, brand, rank, date, detailButton };
         }
 
         function drawWindow() {
@@ -408,6 +422,9 @@
                 const rank = record.data?.rank;
                 const rankText = rank > 0 ? `# ${number.format(rank)}` : record.done ? "N/A" : "…";
                 const dateText = record.data?.publishedDate || (record.done ? "N/A" : "…");
+                if (cells.brand.textContent !== (record.brand || "")) {
+                    cells.brand.textContent = cells.brand.title = record.brand || "";
+                }
                 if (cells.rank.textContent !== rankText) cells.rank.textContent = rankText;
                 if (cells.date.textContent !== dateText) cells.date.textContent = dateText;
             }
@@ -438,7 +455,7 @@
             const filtered = dateCutoff || exclusions.length;
             sorted = records.filter(record => !skippedByKeyword(record) && (!rankedOnly || hasRank(record)) &&
                 !globalThis.productorListingBefore(record.data, dateCutoff) &&
-                !exclusions.some(keyword => record.filterTitle.includes(keyword)));
+                !keywordSkips.isExcluded(record, exclusions));
             if (openRecord && !sorted.includes(openRecord)) hideDetails();
             const value = valueForSort[sortKey];
             if (value) sorted.sort((a, b) => compareValues(value(a), value(b), sortDirection));
@@ -470,8 +487,7 @@
 
         function applyExclusions(text) {
             if (exclusionInput.value !== text) exclusionInput.value = text;
-            exclusions = [...new Set(text.split(",").map(normalizedWords).filter(Boolean))]
-                .map(keyword => ` ${keyword} `);
+            exclusions = keywordSkips.exclusionTerms(text);
         }
 
         async function saveExclusions(id, text) {
@@ -672,7 +688,7 @@
                 const batch = await checkpoint("pages", { id: run.id, from, to: Math.min(from + 11, run.nextPage - 1) });
                 for (const saved of batch) {
                     recovered.pageFingerprints.add(saved.fingerprint);
-                    for (const record of saved.records) recovered.records.set(record.asin, record);
+                    mergePageRecords(recovered, saved.records);
                 }
             }
             let after;
@@ -680,7 +696,7 @@
                 const batch = await checkpoint("listings", { id: run.id, after });
                 for (const saved of batch) {
                     const record = recovered.records.get(saved.asin);
-                    if (record) Object.assign(record, { done: true, data: saved.data });
+                    if (record) applyListing(record, saved.data);
                     if (saved.history) recovered.history[saved.asin] = saved.history;
                     if (saved.estimates) recovered.estimates[saved.asin] = saved.estimates;
                 }
@@ -797,20 +813,21 @@
             if (result.selectedPage && result.selectedPage !== number) throw new Error(`Amazon returned page ${result.selectedPage}`);
             if (!rawFingerprint) throw new Error("Amazon returned no product listings");
             if (target.pageFingerprints.has(fingerprint)) throw new Error("Amazon returned the same listings as an earlier page");
-            const records = [];
-            const seen = new Set();
+            const records = new Map();
             for (const record of result.records) {
-                if ((target.skipSponsored && record.isAdvertising) || target.records.has(record.asin) || seen.has(record.asin)) continue;
-                seen.add(record.asin);
-                record.filterTitle = ` ${normalizedWords(record.title)} `;
-                records.push(record);
+                if (target.skipSponsored && record.isAdvertising) continue;
+                const existing = target.records.get(record.asin);
+                if (existing && (existing.brand || !record.brand)) continue;
+                const first = records.get(record.asin);
+                if (first) first.brand ||= record.brand;
+                else records.set(record.asin, record);
             }
-            return { number, records, fingerprint, last: result.last };
+            return { number, records: [...records.values()], fingerprint, last: result.last };
         }
 
         function applyPage({ number, records, fingerprint, last }) {
             state.pageFingerprints.add(fingerprint);
-            for (const record of records) state.records.set(record.asin, record);
+            mergePageRecords(state, records);
             state.nextPage += 1;
             if (last) {
                 state.lastPage = number;
@@ -1015,8 +1032,7 @@
                     if (!active()) return;
                     await save("listing", { asin: record.asin, data }, contextFor(record));
                     if (!active()) return;
-                    record.data = data;
-                    record.done = true;
+                    applyListing(record, data);
                     skipped.delete(record);
                     collectedSinceMetrics.add(record.asin);
                     listingsProcessed += 1;

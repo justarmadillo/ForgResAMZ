@@ -293,6 +293,24 @@
     font-weight: 600;
 }
 
+.prdm-page-range-meta {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    color: #536263;
+    font-size: 12px;
+}
+
+.prdm-page-range-brand {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.prdm-page-range-brand:empty {
+    display: none;
+}
+
 .prdm-page-range-detail-button {
     padding: 0;
     color: #075d59;

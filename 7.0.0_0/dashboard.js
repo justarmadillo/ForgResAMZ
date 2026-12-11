@@ -4,6 +4,7 @@
     const skippedReview = keywordSkips.createReview();
     const storage = chrome.storage.local;
     const prefix = "forger.dashboard.run.";
+    const namePrefix = "forger.dashboard.run-name.";
     const filterKey = "forger.dashboard.filters";
     const keywordListKey = "forger.dashboard.keyword-lists";
     const lock = "forger-dashboard-scan";
@@ -25,12 +26,14 @@
     let job;
     let checkingAsin;
     let pendingDeleteId;
+    let pendingRenameId;
     const running = () => Boolean(job);
     let editing;
     let filters = [];
     let keywordLists = [];
     const selections = new Set(defaults.map(filter => filter.id));
     const saved = new Map();
+    const runNames = new Map();
 
     function element(tag, label) {
         const node = document.createElement(tag);
@@ -274,6 +277,10 @@
         return { min: lower, max: upper };
     }
 
+    function defaultRunName(run) {
+        return run.keywords[0] + (run.keywords.length > 1 ? " +" + (run.keywords.length - 1) : "");
+    }
+
     function showSaved() {
         $("saved").replaceChildren();
         const runs = [...saved.values()].sort((a, b) => b.started - a.started);
@@ -281,7 +288,7 @@
         for (const run of runs) {
             const row = element("div");
             row.className = "entry";
-            const caption = run.keywords[0] + (run.keywords.length > 1 ? " +" + (run.keywords.length - 1) : "");
+            const caption = runNames.get(run.id) || defaultRunName(run);
             const date = new Date(run.started).toLocaleDateString();
             const button = element("button", "Open");
             button.type = "button";
@@ -292,6 +299,17 @@
                 if (canAutomaticallyCheckDetails(run)) {
                     await scan(run, { mode: "details", automatic: true });
                 }
+            });
+            const rename = element("button", "Rename");
+            rename.type = "button";
+            rename.setAttribute("aria-label", "Rename run for " + caption);
+            rename.onclick = handle(() => {
+                const dialog = $("rename-run");
+                pendingRenameId = run.id;
+                $("run-name").value = caption;
+                dialog.returnValue = "";
+                dialog.showModal();
+                $("run-name").select();
             });
             const remove = element("button", "Delete");
             remove.type = "button";
@@ -306,7 +324,7 @@
             });
             const actions = element("div");
             actions.className = "actions";
-            actions.append(button, remove);
+            actions.append(button, rename, remove);
             row.append(element("span", caption + " · " + date +
                 " · " + (run.done ? Object.values(run.products).some(listingReadyToCheck) ? "Details pending" : "Finished" : "Unfinished")), actions);
             $("saved").append(row);
@@ -316,6 +334,7 @@
     function forgetRun(id) {
         if (active?.id === id) active = undefined;
         saved.delete(id);
+        runNames.delete(id);
     }
 
     function updateText(id, value) {
@@ -392,16 +411,22 @@
         const skipped = [];
         if (active) {
             const run = active;
+            const name = runNames.get(run.id);
+            updateText("heading", name ? "Run progress · " + name : "Run progress");
             const products = Object.values(run.products);
             detailsTotal = products.length;
             detailsDone = 0;
             detailsTimedOut = 0;
             for (const product of products) {
-                if (!listingNeedsDetails(product)) detailsDone++;
-                else if (keywordSkips.matches(product).length) skipped.push(product);
-                else if (product.detailTimedOut) detailsTimedOut++;
+                if (!listingNeedsDetails(product)) {
+                    detailsDone++;
+                } else if (keywordSkips.matches(product).length) {
+                    detailsTotal--;
+                    if (listingNeedsCoreDetails(product)) skipped.push(product);
+                } else if (product.detailTimedOut) {
+                    detailsTimedOut++;
+                }
             }
-            detailsTotal -= skipped.length;
             skippedReview.update(skipped);
             $("run-settings").textContent = [markets[run.market], "Pages " + run.from + "–" + run.to,
                 ...describePrice(run.price), ...run.filters.map(filter => filter.name)].join(" · ");
@@ -467,6 +492,7 @@
             for (const record of result.records) {
                 const { asin, title, url: productUrl, purchases, image, previewImage, isAdvertising, priceCents } = record;
                 const product = run.products[asin] ||= { asin, title, url: productUrl, purchases, keywords: [] };
+                product.brand ||= record.brand;
                 product.image ||= image;
                 product.previewImage ||= previewImage;
                 product.purchases ||= purchases;
@@ -498,8 +524,16 @@
             !Number.isSafeInteger(product.priceCents) && !product.details?.priceChecked;
     }
 
-    function listingNeedsDetails(product) {
+    function listingNeedsCoreDetails(product) {
         return !product.details || listingNeedsPrice(product);
+    }
+
+    function listingNeedsBrand(product) {
+        return !product.brand && !product.details?.brandChecked;
+    }
+
+    function listingNeedsDetails(product) {
+        return listingNeedsCoreDetails(product) || listingNeedsBrand(product);
     }
 
     function listingReadyToCheck(product) {
@@ -529,7 +563,8 @@
             });
             const request = chrome.runtime.sendMessage({ cmd: "researchProductBasics", reportErrors: true, data: {
                 asin: product.asin, rangeScan: true, forceFresh,
-                includeImage: !product.image, includePrice: listingNeedsPrice(product),
+                includeImage: !product.image && listingNeedsCoreDetails(product),
+                includePrice: listingNeedsPrice(product), includeBrand: listingNeedsBrand(product),
             } });
             return await Promise.race([interruption, request]);
         } finally {
@@ -542,18 +577,24 @@
         const response = await requestListingDetails(product, signal, forceFresh);
         signal.throwIfAborted();
         if ([404, 410].includes(response?.error?.status)) {
-            product.details = { ...product.details, priceChecked: true };
+            product.details = { ...product.details, priceChecked: true, brandChecked: true };
         } else if (response?.result && !response?.error) {
-            const { rank, publishedDate, publishedDateInt, image, priceCents } = response.result;
-            const previous = product.details;
-            product.details = {
-                rank: rank || previous?.rank,
-                publishedDate: publishedDate || previous?.publishedDate,
-                publishedDateInt: publishedDateInt || previous?.publishedDateInt,
-                priceChecked: true,
-            };
-            if (Number.isSafeInteger(priceCents)) product.priceCents ??= priceCents;
-            product.image ||= globalThis.productorSearchPage.amazonImageUrl(image);
+            const { title, brand, rank, publishedDate, publishedDateInt, image, priceCents } = response.result;
+            if (listingNeedsCoreDetails(product)) {
+                const previous = product.details;
+                if (title?.trim()) product.title = title.trim();
+                product.details = {
+                    ...previous,
+                    rank: rank || previous?.rank,
+                    publishedDate: publishedDate || previous?.publishedDate,
+                    publishedDateInt: publishedDateInt || previous?.publishedDateInt,
+                    priceChecked: true,
+                };
+                if (Number.isSafeInteger(priceCents)) product.priceCents ??= priceCents;
+                product.image ||= globalThis.productorSearchPage.amazonImageUrl(image);
+            }
+            product.brand = globalThis.productorBrandName(brand) || product.brand;
+            product.details.brandChecked = true;
         } else {
             throw Object.assign(new Error(response?.error?.message || "Listing details could not be loaded."),
                 { name: response?.error?.name || "Error", status: response?.error?.status, retryAfter: response?.error?.retryAfter });
@@ -782,6 +823,7 @@
         keywordLists = state[keywordListKey] || [];
         for (const [key, run] of Object.entries(state)) {
             if (key.startsWith(prefix) && run?.market === us) saved.set(run.id, run);
+            if (key.startsWith(namePrefix) && typeof run === "string") runNames.set(key.slice(namePrefix.length), run);
         }
         chrome.storage.onChanged.addListener((changes, area) => {
             if (area !== "local") return;
@@ -795,6 +837,13 @@
             }
             let changed = false;
             for (const [key, change] of Object.entries(changes)) {
+                if (key.startsWith(namePrefix)) {
+                    const id = key.slice(namePrefix.length);
+                    if (change.newValue) runNames.set(id, change.newValue);
+                    else runNames.delete(id);
+                    changed = true;
+                    continue;
+                }
                 if (!key.startsWith(prefix)) continue;
                 const id = key.slice(prefix.length);
                 if (running() && active?.id === id) continue;
@@ -852,13 +901,36 @@
         });
         $("resume").onclick = handle(() => scan(active));
         $("load-details").onclick = handle(() => scan(active, { mode: "details" }));
+        $("rename-run").onclose = handle(async event => {
+            const id = pendingRenameId;
+            pendingRenameId = undefined;
+            if (!id || event.currentTarget.returnValue !== "save") return;
+            const name = $("run-name").value.trim();
+            const nameKey = namePrefix + id;
+            await navigator.locks.request(nameKey, async () => {
+                const runKey = prefix + id;
+                const run = (await storage.get(runKey))[runKey];
+                if (!run) throw new Error("This saved run has been deleted.");
+                if (name && name !== defaultRunName(run)) {
+                    await storage.set({ [nameKey]: name });
+                    runNames.set(id, name);
+                } else {
+                    await storage.remove(nameKey);
+                    runNames.delete(id);
+                }
+                render();
+                $("saved-runs-title").focus();
+                alert("Run name saved.");
+            });
+        });
         $("delete-run").onclose = handle(async event => {
             const id = pendingDeleteId;
             pendingDeleteId = undefined;
             if (!id || event.currentTarget.returnValue !== "delete") return;
             await navigator.locks.request(prefix + id, { ifAvailable: true }, async lease => {
                 if (!lease) throw new Error("Pause the run before deleting it.");
-                await storage.remove(prefix + id);
+                const nameKey = namePrefix + id;
+                await navigator.locks.request(nameKey, () => storage.remove([prefix + id, nameKey]));
                 forgetRun(id);
                 render();
                 $("saved-runs-title").focus();

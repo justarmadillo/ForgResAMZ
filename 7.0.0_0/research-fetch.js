@@ -3,6 +3,22 @@ globalThis.productorListingBefore = function (listing, cutoffTime) {
     return date > 0 && date < cutoffTime;
 };
 
+globalThis.productorBrandName = function (value) {
+    if (typeof value !== "string") return "";
+    return value.replace(/\s+/g, " ").trim()
+        .replace(/^(?:Brand|Marke|Marca|Marque|Merk|ブランド)\s*[:：]\s*/i, "")
+        .replace(/^Visit the (.+) Store$/i, "$1")
+        .replace(/^Besuche den (.+)-Store$/i, "$1")
+        .trim();
+};
+
+globalThis.productorListingBrand = function (find) {
+    const name = find("#productOverview .po-brand .po-break-word, #productOverview .po-brand .a-span9").first().text().trim() ||
+        find("#bylineInfo:not(:has(.author))").first().text().trim() || find("#brand").first().text().trim() ||
+        find("#brand img").first().attr("alt");
+    return globalThis.productorBrandName(name);
+};
+
 globalThis.productorUSDPriceCents = function (text) {
     const amount = text?.trim().match(/^(?:US\s*\$|USD|\$)\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?$/i);
     if (!amount) return null;

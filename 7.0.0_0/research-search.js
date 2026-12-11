@@ -1,5 +1,5 @@
 (() => {
-    const { cardSelector, pastMonthPurchases, parseSearchPage, isSponsored } = globalThis.productorSearchPage;
+    const { cardSelector, pastMonthPurchases, parseSearchPage, isSponsored, listingTitle, listingBrand } = globalThis.productorSearchPage;
     // Keep the field order stable so existing page-range checkpoints can be resumed.
     const researchFields = [
         ["ResearchFocusKeywords", "Focus keywords", "main"],
@@ -190,6 +190,7 @@
     }
 
     function showListingBasics(entry, data) {
+        if (data?.brand) entry.brand = data.brand;
         if (data?.rank > 0 || !entry.rank) showRank(entry, data);
         if ((data?.publishedDate && data.publishedDateInt > 0) || !entry.publishedDateInt) showDateAdded(entry, data);
     }
@@ -379,6 +380,7 @@
                 const cached = forceFresh ? undefined : listingLookups.get(record.asin)?.result;
                 return { ...data,
                     asin: record.asin, title: data?.title || record.title, sourcePage: record.sourcePage, position: record.position,
+                    brand: globalThis.productorBrandName(data?.brand) || record.brand || cached?.brand,
                     rank: Number(data?.rank || cached?.rank) || 0, publishedDate: data?.publishedDate || cached?.publishedDate,
                     publishedDateInt: Number(data?.publishedDateInt || cached?.publishedDateInt) || 0, isAdvertising: record.isAdvertising,
                 };
@@ -433,6 +435,7 @@
                                 applyCurrentFilters(entry);
                             }
                         }
+                        if (result?.brand) updateSkippedReview();
                     }
                 }).finally(() => {
                     pendingListings -= 1;
@@ -478,16 +481,18 @@
                 card.dataset.salesPos ||= entries.size;
                 const isAdvertising = isSponsored(card);
                 card.dataset.isadvertising = isAdvertising ? 1 : 0;
-                const title = globalThis.productorSearchPage.listingTitle(card, asin);
-                const entry = { asin, title, card, panel, isAdvertising };
+                const entry = { asin, card, panel, isAdvertising };
                 entries.set(card, entry);
                 const lookup = listingLookups.get(asin);
                 if (lookup?.result !== undefined) showListingBasics(entry, lookup.result);
             }
             entriesByAsin.clear();
             for (const entry of entries.values()) {
-                entry.title = globalThis.productorSearchPage.listingTitle(entry.card, entry.asin);
-                if (!entriesByAsin.has(entry.asin)) entriesByAsin.set(entry.asin, entry);
+                entry.title = listingTitle(entry.card, entry.asin);
+                entry.brand = listingLookups.get(entry.asin)?.result?.brand || listingBrand(entry.card, entry.title);
+                const first = entriesByAsin.get(entry.asin);
+                if (first) first.brand ||= entry.brand;
+                else entriesByAsin.set(entry.asin, entry);
             }
             for (const entry of entries.values()) {
                 if ((!skipSponsoredInput.checked || !entry.isAdvertising) &&
@@ -796,7 +801,9 @@
                         pauseForError("Some listing details could not be loaded.");
                         return;
                     }
-                    const product = { ...data, asin, rank: data.rank || matchingEntries[0].rank || 0,
+                    const entry = entriesByAsin.get(asin) || matchingEntries[0];
+                    const product = { ...data, asin, title: data.title || entry.title,
+                        brand: globalThis.productorBrandName(data.brand) || entry.brand, rank: data.rank || matchingEntries[0].rank || 0,
                         publishedDateInt: data.publishedDateInt || matchingEntries[0].publishedDateInt || 0 };
                     products.set(asin, product);
                     for (const entry of matchingEntries) {
